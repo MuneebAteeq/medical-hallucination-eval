@@ -1,0 +1,11 @@
+# Core — required to run step1-step4
+requests>=2.32
+python-dotenv>=1.0   # optional at runtime (manual .env fallback exists), but keep installed for normal use
+
+# Optional — enables BiomedicalSemanticReranker in step4 (better PubMed evidence
+# ranking). Without these, step4 still runs, just with reranking disabled.
+# transformers>=4.40
+# torch>=2.2
+
+# Dev — test suite (tests/ are unittest-style; pytest is a convenient runner)
+pytest>=8.0

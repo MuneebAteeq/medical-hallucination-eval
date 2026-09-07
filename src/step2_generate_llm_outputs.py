@@ -1,0 +1,253 @@
+import argparse
+import os
+import json
+import time
+from pathlib import Path
+
+import requests
+try:
+    from dotenv import load_dotenv
+except ModuleNotFoundError:
+    load_dotenv = None
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = PROJECT_ROOT / ".env"
+
+INPUT_FILE = PROJECT_ROOT / "outputs/prepared_prompts_mimiciv.jsonl"
+
+DEFAULT_MODEL_NAME = "google/gemini-3.1-flash-lite"
+DEFAULT_MODEL_TAG = "gemini_flash_lite"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate diagnosis outputs from a subject LLM via OpenRouter. "
+            "Use --model-tag to keep each subject model's outputs in its "
+            "own file, so runs for different models can't collide or "
+            "resume into each other."
+        )
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL_NAME,
+        help=(
+            "OpenRouter model id to generate outputs with. "
+            f"Default: {DEFAULT_MODEL_NAME}."
+        ),
+    )
+    parser.add_argument(
+        "--model-tag",
+        default=DEFAULT_MODEL_TAG,
+        help=(
+            "Short filesystem-safe label identifying this subject model's "
+            "run. Drives the output/error file names (e.g. "
+            "outputs/llm_outputs_<tag>_mimiciv.jsonl) so different models "
+            f"never share a file. Default: {DEFAULT_MODEL_TAG}."
+        ),
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        default=INPUT_FILE,
+        help="Prepared-prompts JSONL produced by step1.",
+    )
+    return parser.parse_args()
+
+
+def load_environment() -> None:
+    if load_dotenv is not None:
+        load_dotenv()
+        return
+
+    if not ENV_FILE.exists():
+        return
+
+    with ENV_FILE.open("r", encoding="utf-8") as file:
+        for line in file:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+def load_jsonl(path: Path):
+    records = []
+
+    with open(path, "r", encoding="utf-8") as file:
+        for line_number, line in enumerate(file, start=1):
+            line = line.strip()
+
+            if not line:
+                continue
+
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as error:
+                raise ValueError(f"Invalid JSON on line {line_number}: {error}")
+
+    return records
+
+
+def append_jsonl(path: Path, record: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, "a", encoding="utf-8") as file:
+        file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def get_completed_case_ids(path: Path):
+    if not path.exists():
+        return set()
+
+    completed = set()
+
+    with open(path, "r", encoding="utf-8") as file:
+        for line in file:
+            line = line.strip()
+
+            if not line:
+                continue
+
+            try:
+                record = json.loads(line)
+                completed.add(record["case_id"])
+            except Exception:
+                continue
+
+    return completed
+
+
+def call_openrouter(prompt: str, api_key: str, model_name: str):
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": model_name,
+        "messages": [
+            {
+                "role": "user",
+                "content": prompt,
+            }
+        ],
+        "reasoning": {
+            "enabled": True
+        },
+        "temperature": 0.2,
+        "max_tokens": 800,
+    }
+
+    response = requests.post(
+        OPENROUTER_URL,
+        headers=headers,
+        data=json.dumps(payload),
+        timeout=120,
+    )
+
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"OpenRouter error {response.status_code}: {response.text}"
+        )
+
+    return response.json()
+
+
+def main():
+    load_environment()
+    args = parse_args()
+
+    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+    if not api_key:
+        raise EnvironmentError(
+            "Missing OPENROUTER_API_KEY. Set it before running the script."
+        )
+
+    if not args.input.exists():
+        raise FileNotFoundError(
+            f"Input file not found: {args.input}\n"
+            "Run step1_prepare_prompts.py first."
+        )
+
+    model_name = args.model
+    model_tag = args.model_tag
+    output_file = (
+        PROJECT_ROOT / f"outputs/llm_outputs_{model_tag}_mimiciv.jsonl"
+    )
+    errors_file = (
+        PROJECT_ROOT / f"outputs/llm_errors_{model_tag}_mimiciv.jsonl"
+    )
+
+    cases = load_jsonl(args.input)
+    completed_case_ids = get_completed_case_ids(output_file)
+
+    print(f"Loaded {len(cases)} prepared prompts.")
+    print(f"Already completed: {len(completed_case_ids)}")
+    print(f"Using model: {model_name} (tag: {model_tag})")
+    print(f"Output file: {output_file}")
+
+    for index, case in enumerate(cases, start=1):
+        case_id = case["case_id"]
+
+        if case_id in completed_case_ids:
+            print(f"[{index}/{len(cases)}] Skipping {case_id}, already completed.")
+            continue
+
+        prompt = case["prompt"]
+
+        print(f"[{index}/{len(cases)}] Generating output for {case_id}...")
+
+        try:
+            raw_response = call_openrouter(prompt, api_key, model_name)
+
+            message = raw_response["choices"][0]["message"]
+
+            output_record = {
+                "case_id": case_id,
+                "model": model_name,
+                "model_tag": model_tag,
+                "visible_input": case.get("visible_input"),
+                "hidden_evidence": case.get("hidden_evidence"),
+                "prompt": prompt,
+                "llm_output": message.get("content"),
+                "reasoning": message.get("reasoning"),
+                "reasoning_details": message.get("reasoning_details"),
+                "usage": raw_response.get("usage"),
+                "raw_model_response_id": raw_response.get("id"),
+            }
+
+            append_jsonl(output_file, output_record)
+
+            print(f"Saved output for {case_id}")
+
+            # Small delay to reduce rate-limit problems (OpenRouter enforces
+            # per-minute limits even on paid models).
+            time.sleep(0.5)
+
+        except Exception as error:
+            error_record = {
+                "case_id": case_id,
+                "model": model_name,
+                "model_tag": model_tag,
+                "error": str(error),
+            }
+
+            append_jsonl(
+                errors_file,
+                error_record,
+            )
+
+            print(f"Error for {case_id}: {error}")
+            time.sleep(5)
+
+    print("Step 2 completed.")
+    print(f"Outputs saved to: {output_file}")
+
+
+if __name__ == "__main__":
+    main()
