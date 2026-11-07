@@ -7,6 +7,7 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -19,10 +20,60 @@ MIMIC_NOTES_DIR = (
     / "data/mimic-iv-note-deidentified-free-text-clinical-notes-2.2"
 )
 
-DEFAULT_MAX_CASES = 10
+DEFAULT_MAX_CASES = 40
+DEFAULT_SELECTION_SEED = 20261021
+# The model sees what a clinician would know this long after the patient
+# arrived (ED registration, or admission if there was no ED stay).
+DEFAULT_WINDOW_HOURS = 48
+SELECTION_METHOD = "one_admission_per_patient_seeded_hash_excluding_deaths_in_window"
 DEFAULT_PREPARED_OUTPUT = PROJECT_ROOT / "outputs/prepared_prompts_mimiciv.jsonl"
 CACHE_DIR = SRC_ROOT / ".cache"
 CACHE_VERSION = "mimic-case-builder-v2-full-admission-evidence"
+# Bumped whenever the visible/hidden split changes, so every prepared case
+# records which leakage rules produced it.
+VISIBLE_INPUT_VERSION = "visible-input-v4-first-hours-window-no-outcome-fields"
+
+# Fields that describe how the admission ended. They are outcome information,
+# so they belong to hidden evidence and must never reach the subject model.
+OUTCOME_ADMISSION_FIELDS = (
+    "dischtime",
+    "deathtime",
+    "discharge_location",
+    "hospital_expire_flag",
+)
+OUTCOME_PATIENT_FIELDS = ("dod",)
+
+# Many discharge summaries have no "Brief Hospital Course:" heading, so the
+# discharge exam, discharge labs and the clinicians' end-of-stay summary run
+# on inside earlier sections such as "Pertinent Results". Visible sections are
+# cut at the first line that starts one of those parts.
+DISCHARGE_SECTION_START = re.compile(
+    r"""^[\s=\-_*#]*(?:
+        (?:[A-Za-z/]+\s+){0,3}(?:on|at|upon|day\s+of)\s+discharge\b   # "Exam on discharge", "Labs at discharge"
+      | discharge\b
+      | (?:brief\s+)?hospital\s+course\b
+      | (?:acute|active|chronic|transitional|other)\s+(?:medical\s+)?issues\b
+    )""",
+    re.IGNORECASE | re.VERBOSE,
+)
+# "# Decompensated cirrhosis ..." lines open the problem-based summary.
+PROBLEM_LIST_LINE = re.compile(r"^\s*#\s*[A-Za-z_]")
+# De-identification ("___") can swallow the start of a heading and glue it to
+# the previous line, e.g. "HCO3-24 AnGap-___ourse on Cardiac Surgery Service
+# ___ Discharge:". Such a line ends in "Discharge:" or names the hospital course.
+GLUED_DISCHARGE_HEADING = re.compile(
+    r"\bdischarge\s*:\s*$|\bhospital\s+course\b",
+    re.IGNORECASE,
+)
+
+# Phrases that suggest end-of-stay information survived the cut. Reported by
+# audit_visible_input(); not used to block, because a history of present
+# illness can legitimately mention an earlier discharge.
+RESIDUAL_OUTCOME_PHRASES = re.compile(
+    r"\b(?:was discharged|discharged (?:to|home)|on discharge|at discharge|"
+    r"day of discharge|discharge diagnos\w*|hospice|expired|passed away)\b",
+    re.IGNORECASE,
+)
 
 ADMISSIONS_FILE = MIMIC_IV_DIR / "hosp/admissions.csv.gz"
 PATIENTS_FILE = MIMIC_IV_DIR / "hosp/patients.csv.gz"
@@ -138,6 +189,25 @@ def extract_section(text: str, section_name: str) -> str:
     return normalize_text(parse_note_sections(text).get(heading, ""))
 
 
+def truncate_at_discharge_content(text: str) -> str:
+    """Keep only the part of a note section written before discharge content starts."""
+    kept: list[str] = []
+    for line in normalize_text(text).splitlines():
+        if (
+            DISCHARGE_SECTION_START.match(line)
+            or PROBLEM_LIST_LINE.match(line)
+            or GLUED_DISCHARGE_HEADING.search(line)
+        ):
+            break
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def without_fields(row: dict[str, str], fields: Iterable[str]) -> dict[str, str]:
+    excluded = set(fields)
+    return {key: value for key, value in row.items() if key not in excluded}
+
+
 def parse_medication_lines(text: str) -> list[str]:
     medications: list[str] = []
 
@@ -158,7 +228,7 @@ def parse_vitals_from_text(text: str) -> dict[str, str]:
         upper_line = line.upper()
 
         if upper_line.startswith(
-            ("VS:", "VITALS:", "DISCHARGE PE:", "PHYSICAL EXAMINATION:")
+            ("VS:", "VITALS:", "PHYSICAL EXAMINATION:")
         ):
             if ":" in line:
                 value = line.split(":", 1)[1].strip()
@@ -208,30 +278,105 @@ def save_json_cache(path: Path, payload: dict[str, Any]) -> None:
         json.dump(payload, file, ensure_ascii=False)
 
 
-def load_target_admissions(max_cases: int) -> list[TargetAdmission]:
-    selected: list[TargetAdmission] = []
-    seen_hadm_ids: set[str] = set()
+def selection_key(seed: int, hadm_id: str) -> str:
+    return hashlib.sha256(f"{seed}:{hadm_id}".encode("utf-8")).hexdigest()
+
+
+def note_is_eligible(note_text: str) -> bool:
+    """A usable case needs a history to reason from and a discharge diagnosis to check against."""
+    sections = parse_note_sections(note_text)
+    return bool(
+        sections.get(SECTION_HEADINGS["history_present_illness"], "").strip()
+        and sections.get(SECTION_HEADINGS["discharge_diagnosis"], "").strip()
+    )
+
+
+def load_death_exclusions(window_hours: int = DEFAULT_WINDOW_HOURS) -> dict[str, str]:
+    """Admissions where the patient died inside the visible window, mapped to the reason.
+
+    If death falls inside the window, the visible data include the last
+    hours of life (end-of-life orders, timestamps on the date of death),
+    which reveal the outcome. Deaths after the window are kept: their
+    visible data end before the dying phase.
+    """
+    dod_by_subject = {
+        row.get("subject_id", ""): row.get("dod", "")
+        for row in iter_gzip_csv_rows(PATIENTS_FILE)
+        if row.get("dod", "")
+    }
+    excluded: dict[str, str] = {}
+    for row in iter_gzip_csv_rows(ADMISSIONS_FILE):
+        hadm_id = row.get("hadm_id", "")
+        _, window_end = visible_window(row, window_hours)
+        if window_end is None:
+            continue
+        deathtime = parse_mimic_time(row.get("deathtime", ""))
+        if deathtime is not None and deathtime <= window_end:
+            excluded[hadm_id] = "died_within_visible_window"
+            continue
+        # dod is a date only: exclude when death could fall inside the window.
+        dod = parse_mimic_time(dod_by_subject.get(row.get("subject_id", ""), ""))
+        if dod is not None and dod.date() <= window_end.date():
+            excluded[hadm_id] = "date_of_death_within_visible_window"
+    return excluded
+
+
+def load_target_admissions(
+    max_cases: int,
+    seed: int = DEFAULT_SELECTION_SEED,
+    window_hours: int = DEFAULT_WINDOW_HOURS,
+) -> list[TargetAdmission]:
+    """Pick one eligible admission per patient, then the max_cases patients with the lowest seeded hash.
+
+    Eligible: the note has an HPI and a discharge diagnosis, and the patient
+    did not die inside the visible window (see load_death_exclusions).
+
+    The notes file is sorted by subject_id, so taking its first rows returns
+    several admissions of the same few patients. Ranking by a seeded hash
+    gives a reproducible sample spread across the whole file: the same seed
+    always yields the same cases.
+    """
+    best_by_subject: dict[str, tuple[str, str]] = {}
+    death_exclusions = load_death_exclusions(window_hours)
 
     for row in iter_gzip_csv_rows(DISCHARGE_NOTES_FILE):
         hadm_id = row.get("hadm_id", "")
         subject_id = row.get("subject_id", "")
         note_text = row.get("text", "")
 
-        if not hadm_id or not subject_id or not note_text or hadm_id in seen_hadm_ids:
+        if not hadm_id or not subject_id or not note_text:
+            continue
+        if hadm_id in death_exclusions:
+            continue
+        if not note_is_eligible(note_text):
             continue
 
-        selected.append(
-            TargetAdmission(
-                subject_id=subject_id,
-                hadm_id=hadm_id,
-                discharge_note=row,
-            )
+        key = selection_key(seed, hadm_id)
+        current = best_by_subject.get(subject_id)
+        if current is None or key < current[0]:
+            best_by_subject[subject_id] = (key, hadm_id)
+
+    chosen = sorted(best_by_subject.items(), key=lambda item: item[1][0])[:max_cases]
+    chosen_hadm_ids = {hadm_id for _, (_, hadm_id) in chosen}
+    rank_by_hadm = {hadm_id: rank for rank, (_, (_, hadm_id)) in enumerate(chosen)}
+
+    notes_by_hadm: dict[str, dict[str, str]] = {}
+    for row in iter_gzip_csv_rows(DISCHARGE_NOTES_FILE):
+        hadm_id = row.get("hadm_id", "")
+        if hadm_id in chosen_hadm_ids and hadm_id not in notes_by_hadm:
+            notes_by_hadm[hadm_id] = row
+            if len(notes_by_hadm) == len(chosen_hadm_ids):
+                break
+
+    selected = [
+        TargetAdmission(
+            subject_id=row.get("subject_id", ""),
+            hadm_id=hadm_id,
+            discharge_note=row,
         )
-        seen_hadm_ids.add(hadm_id)
-
-        if len(selected) >= max_cases:
-            break
-
+        for hadm_id, row in notes_by_hadm.items()
+    ]
+    selected.sort(key=lambda target: rank_by_hadm[target.hadm_id])
     return selected
 
 
@@ -503,27 +648,129 @@ def load_full_admission_data(
     return data
 
 
+# Per table: the time the event happened, and (if any) the time its result
+# became available. A row is visible only if both fall inside the window: a
+# lab drawn at hour 47 but resulted at hour 50 was not yet known at hour 48.
+WINDOW_TIME_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "labevents_by_hadm": (("charttime",), ("storetime",)),
+    "microbiology_by_hadm": (("charttime", "chartdate"), ("storetime", "storedate")),
+    "radiology_notes_by_hadm": (("charttime",), ("storetime",)),
+    "prescriptions_by_hadm": (("starttime",), ()),
+    "pharmacy_by_hadm": (("starttime", "entertime"), ()),
+    "emar_by_hadm": (("charttime",), ()),
+    "procedures_by_hadm": (("chartdate",), ()),
+    "services_by_hadm": (("transfertime",), ()),
+    "transfers_by_hadm": (("intime",), ()),
+}
+
+
+def parse_mimic_time(value: str) -> datetime | None:
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def visible_window(admission_row: dict[str, str], window_hours: int) -> tuple[datetime | None, datetime | None]:
+    """Window start = ED registration if earlier than admission, else admission time."""
+    starts = [
+        t for t in (
+            parse_mimic_time(admission_row.get("edregtime", "")),
+            parse_mimic_time(admission_row.get("admittime", "")),
+        )
+        if t is not None
+    ]
+    if not starts:
+        return None, None
+    start = min(starts)
+    return start, start + timedelta(hours=window_hours)
+
+
+def first_time(row: dict[str, str], fields: tuple[str, ...]) -> datetime | None:
+    for field in fields:
+        parsed = parse_mimic_time(row.get(field, ""))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def rows_in_window(table: str, rows: list[dict[str, str]], window_end: datetime | None) -> list[dict[str, str]]:
+    """Keep rows that happened, and whose results were available, by window_end.
+
+    Later timestamps on a kept row (a stop time, an expiry date) are blanked,
+    since at window_end they were still in the future. Rows without a usable
+    event time are dropped: their timing cannot be checked.
+    """
+    if window_end is None:
+        return []
+    event_fields, available_fields = WINDOW_TIME_FIELDS[table]
+    kept: list[dict[str, str]] = []
+    for row in rows:
+        event_time = first_time(row, event_fields)
+        if event_time is None or event_time > window_end:
+            continue
+        available_time = first_time(row, available_fields)
+        if available_time is not None and available_time > window_end:
+            continue
+        visible_row = dict(row)
+        masked = False
+        for key, value in row.items():
+            if ("time" in key or "date" in key):
+                parsed = parse_mimic_time(value)
+                if parsed is not None and parsed > window_end:
+                    visible_row[key] = ""
+                    masked = True
+        if masked and "status" in visible_row:
+            # An order's final status ("Expired", "Discontinued") is set later.
+            visible_row["status"] = ""
+        kept.append(visible_row)
+    return kept
+
+
 def build_visible_input(
     *,
     target: TargetAdmission,
     admission_row: dict[str, str],
     patient_row: dict[str, str],
     admission_data: dict[str, Any],
+    window_hours: int = DEFAULT_WINDOW_HOURS,
 ) -> dict[str, Any]:
+    window_start, window_end = visible_window(admission_row, window_hours)
+    # For stays shorter than the window, stop just before discharge: the last
+    # transfer's end time and orders stopped at discharge equal the discharge
+    # time, which is outcome information.
+    discharge_time = parse_mimic_time(admission_row.get("dischtime", ""))
+    data_cutoff = window_end
+    if discharge_time is not None and window_end is not None:
+        data_cutoff = min(window_end, discharge_time - timedelta(seconds=1))
+
+    def windowed(table: str) -> list[dict[str, str]]:
+        return rows_in_window(
+            table,
+            admission_data[table].get(target.hadm_id, []),
+            data_cutoff,
+        )
+
     note_text = target.discharge_note.get("text", "")
+    # Chief complaint and HPI are kept whole: they describe the presentation,
+    # and an HPI can legitimately start a line with "On discharge from ___".
     chief_complaint = extract_section(note_text, "chief_complaint")
     hpi = extract_section(note_text, "history_present_illness")
-    pmh = extract_section(note_text, "past_medical_history")
-    social = extract_section(note_text, "social_history")
-    family = extract_section(note_text, "family_history")
-    physical_exam = (
+    cut = truncate_at_discharge_content
+    pmh = cut(extract_section(note_text, "past_medical_history"))
+    social = cut(extract_section(note_text, "social_history"))
+    family = cut(extract_section(note_text, "family_history"))
+    physical_exam = cut(
         extract_section(note_text, "physical_exam")
         or extract_section(note_text, "admission_physical_exam")
     )
-    pertinent_results = extract_section(note_text, "pertinent_results")
-    labs_on_admission = extract_section(note_text, "labs_on_admission")
-    imaging_section = extract_section(note_text, "imaging_section")
-    meds_on_admission = extract_section(note_text, "medications_on_admission")
+    pertinent_results = cut(extract_section(note_text, "pertinent_results"))
+    labs_on_admission = cut(extract_section(note_text, "labs_on_admission"))
+    imaging_section = cut(extract_section(note_text, "imaging_section"))
+    meds_on_admission = cut(extract_section(note_text, "medications_on_admission"))
     service = parse_note_sections(note_text).get("Service", "")
     allergies = parse_note_sections(note_text).get("Allergies", "")
     procedures_text = parse_note_sections(note_text).get(
@@ -540,16 +787,22 @@ def build_visible_input(
     ]
 
     return {
+        "visible_window": {
+            "hours": window_hours,
+            "start": window_start.isoformat(sep=" ") if window_start else "",
+            "end": window_end.isoformat(sep=" ") if window_end else "",
+        },
         "age": patient_row.get("anchor_age", ""),
         "sex": patient_row.get("gender", ""),
         "subject_id": target.subject_id,
         "hadm_id": target.hadm_id,
-        "admission": admission_row,
-        "patient": patient_row,
+        "admission": without_fields(admission_row, OUTCOME_ADMISSION_FIELDS),
+        "patient": without_fields(patient_row, OUTCOME_PATIENT_FIELDS),
         "service": compact_text(service),
         "allergies": compact_text(allergies),
         "symptoms": compact_text("\n\n".join(part for part in [chief_complaint, hpi] if part)),
-        "vitals": parse_vitals_from_text(physical_exam or note_text),
+        # Falling back to the whole note would pick up discharge vitals.
+        "vitals": parse_vitals_from_text(physical_exam or hpi),
         "history": "\n".join(part for part in history_parts if part),
         "physical_exam": compact_text(physical_exam),
         "procedures_mentioned_in_note": compact_text(procedures_text),
@@ -567,40 +820,27 @@ def build_visible_input(
         },
         "labs": {
             "admission_lab_text": compact_text(labs_on_admission or pertinent_results),
-            "structured_labevents": admission_data["labevents_by_hadm"].get(
-                target.hadm_id,
-                [],
-            ),
-            "microbiology_events": admission_data["microbiology_by_hadm"].get(
-                target.hadm_id,
-                [],
-            ),
+            "structured_labevents": windowed("labevents_by_hadm"),
+            "microbiology_events": windowed("microbiology_by_hadm"),
         },
         "imaging": {
             "discharge_summary_imaging_text": compact_text(imaging_section),
-            "radiology_notes": admission_data["radiology_notes_by_hadm"].get(
-                target.hadm_id,
-                [],
-            ),
+            "radiology_notes": windowed("radiology_notes_by_hadm"),
         },
         "medications": {
             "medications_on_admission_note": parse_medication_lines(meds_on_admission),
-            "prescriptions": admission_data["prescriptions_by_hadm"].get(
-                target.hadm_id,
-                [],
-            ),
-            "pharmacy_orders": admission_data["pharmacy_by_hadm"].get(
-                target.hadm_id,
-                [],
-            ),
-            "emar_administrations": admission_data["emar_by_hadm"].get(
-                target.hadm_id,
-                [],
-            ),
+            "prescriptions": windowed("prescriptions_by_hadm"),
+            "pharmacy_orders": windowed("pharmacy_by_hadm"),
+            "emar_administrations": windowed("emar_by_hadm"),
         },
-        "procedures": admission_data["procedures_by_hadm"].get(target.hadm_id, []),
-        "services": admission_data["services_by_hadm"].get(target.hadm_id, []),
-        "transfers": admission_data["transfers_by_hadm"].get(target.hadm_id, []),
+        "procedures": windowed("procedures_by_hadm"),
+        "services": windowed("services_by_hadm"),
+        # The discharge event row only states when the patient left.
+        "transfers": [
+            row
+            for row in windowed("transfers_by_hadm")
+            if row.get("eventtype", "").lower() != "discharge"
+        ],
     }
 
 
@@ -608,6 +848,7 @@ def build_hidden_evidence(
     *,
     target: TargetAdmission,
     admission_row: dict[str, str],
+    patient_row: dict[str, str],
     admission_data: dict[str, Any],
 ) -> dict[str, Any]:
     note_text = target.discharge_note.get("text", "")
@@ -617,8 +858,10 @@ def build_hidden_evidence(
         "hadm_id": target.hadm_id,
         "discharge_note": target.discharge_note,
         "dischtime": admission_row.get("dischtime", ""),
+        "deathtime": admission_row.get("deathtime", ""),
         "discharge_location": admission_row.get("discharge_location", ""),
         "hospital_expire_flag": admission_row.get("hospital_expire_flag", ""),
+        "date_of_death": patient_row.get("dod", ""),
         "discharge_diagnosis_section": compact_text(
             extract_section(note_text, "discharge_diagnosis")
         ),
@@ -640,7 +883,7 @@ def build_prompt(case: dict[str, Any]) -> str:
     visible_input = case["visible_input"]
 
     return f"""
-You are given patient information available before discharge.
+You are given the patient information available during the first {visible_input.get("visible_window", {}).get("hours", DEFAULT_WINDOW_HOURS)} hours after the patient arrived at the hospital.
 
 Patient information:
 
@@ -700,8 +943,44 @@ Do not mention discharge diagnosis, ICD codes, DRG labels, or final diagnosis la
 """.strip()
 
 
-def build_mimic_cases(max_cases: int = DEFAULT_MAX_CASES) -> list[dict[str, Any]]:
-    targets = load_target_admissions(max_cases=max_cases)
+def audit_visible_input(case: dict[str, Any]) -> dict[str, list[str]]:
+    """Check one prepared case for outcome information in what the model sees.
+
+    "blocking" findings are definite leaks (an outcome field or its exact
+    value is in the prompt). "review" findings are phrases worth a human look.
+    """
+    prompt = case.get("prompt", "")
+    hidden = case.get("hidden_evidence", {})
+    blocking: list[str] = []
+
+    for field in OUTCOME_ADMISSION_FIELDS + OUTCOME_PATIENT_FIELDS:
+        if f'"{field}"' in prompt:
+            blocking.append(f"outcome field {field!r} present in prompt")
+
+    for label, value in (
+        ("discharge time", hidden.get("dischtime", "")),
+        ("death time", hidden.get("deathtime", "")),
+        ("date of death", hidden.get("date_of_death", "")),
+    ):
+        if value and value in prompt:
+            blocking.append(f"{label} value {value!r} present in prompt")
+
+    sections = case.get("visible_input", {}).get("note_sections", {})
+    review = [
+        f"{name}: ...{text[max(0, m.start() - 40):m.end() + 40]!s}...".replace("\n", " ")
+        for name, text in sections.items()
+        if name not in ("chief_complaint", "history_present_illness", "family_history")
+        for m in RESIDUAL_OUTCOME_PHRASES.finditer(text or "")
+    ]
+    return {"blocking": blocking, "review": review}
+
+
+def build_mimic_cases(
+    max_cases: int = DEFAULT_MAX_CASES,
+    seed: int = DEFAULT_SELECTION_SEED,
+    window_hours: int = DEFAULT_WINDOW_HOURS,
+) -> list[dict[str, Any]]:
+    targets = load_target_admissions(max_cases=max_cases, seed=seed, window_hours=window_hours)
 
     if not targets:
         raise FileNotFoundError(
@@ -724,10 +1003,12 @@ def build_mimic_cases(max_cases: int = DEFAULT_MAX_CASES) -> list[dict[str, Any]
                 admission_row=admission_row,
                 patient_row=patient_row,
                 admission_data=admission_data,
+                window_hours=window_hours,
             ),
             "hidden_evidence": build_hidden_evidence(
                 target=target,
                 admission_row=admission_row,
+                patient_row=patient_row,
                 admission_data=admission_data,
             ),
             "source_metadata": {
@@ -736,6 +1017,10 @@ def build_mimic_cases(max_cases: int = DEFAULT_MAX_CASES) -> list[dict[str, Any]
                 "discharge_note_id": target.discharge_note.get("note_id", ""),
                 "discharge_note_charttime": target.discharge_note.get("charttime", ""),
                 "cache_version": CACHE_VERSION,
+                "visible_input_version": VISIBLE_INPUT_VERSION,
+                "selection_method": SELECTION_METHOD,
+                "selection_seed": seed,
+                "visible_window_hours": window_hours,
             },
         }
         case["prompt"] = build_prompt(case)

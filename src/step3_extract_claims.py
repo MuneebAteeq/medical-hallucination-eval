@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any
 
 import requests
+
+from run_provenance import (
+    build_run_config,
+    check_resume_settings,
+    environment_snapshot,
+    file_sha256,
+    openrouter_provider_routing,
+)
+
 try:
     from dotenv import load_dotenv
 except ModuleNotFoundError:
@@ -123,9 +132,6 @@ MEANINGFUL_QUALIFIERS = {
 }
 
 REVIEW_PATTERNS = (
-    r"\brespiratory and cardiovascular\b",
-    r"\bgas exchange and perfusion\b",
-    r"\btypical and atypical\b",
     r"\bthis clinical assessment\b",
     r"\bthis assessment\b",
     r"\bthis diagnosis\b",
@@ -144,9 +150,6 @@ NUMERIC_INTERPRETATION_MARKERS = {
     "high",
     "normal",
     "abnormal",
-    "tachycardia",
-    "hypoxemia",
-    "distress",
     "consistent with",
 }
 
@@ -200,32 +203,6 @@ PATIENT_SPECIFIC_MARKERS = (
     "patient has",
     "patient shows",
 )
-
-PATIENT_RECORD_DIAGNOSIS_PATTERNS = (
-    "most likely diagnosis",
-    "primary diagnosis",
-    "diagnosis is",
-    "likely diagnosis",
-    "has cirrhosis",
-    "has ascites",
-    "has pneumonia",
-    "has hepatic encephalopathy",
-    "supports the diagnosis",
-    "consistent with the diagnosis",
-)
-
-GENERAL_MEDICAL_KNOWLEDGE_MARKERS = (
-    "standard of care",
-    "first-line",
-    "generally defined as",
-    "diagnostic threshold",
-    "is indicated for",
-    "is used for",
-    "guideline",
-    "typically",
-    "commonly",
-)
-
 
 # ============================================================
 # CLI arguments
@@ -282,6 +259,15 @@ def parse_args() -> argparse.Namespace:
         "--disable-review",
         action="store_true",
         help="Disable the DeepSeek second-pass reviewer.",
+    )
+
+    parser.add_argument(
+        "--allow-settings-change",
+        action="store_true",
+        help=(
+            "Resume into an output file whose existing records were made "
+            "with different settings. Off by default."
+        ),
     )
 
     args = parser.parse_args()
@@ -454,6 +440,7 @@ def call_openrouter_json(
     max_tokens: int,
     session: requests.Session | None = None,
     max_retries: int = 3,
+    provider: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -481,6 +468,9 @@ def call_openrouter_json(
         },
     }
 
+    if provider:
+        payload["provider"] = provider
+
     response = request_with_retries(
         url=OPENROUTER_URL,
         headers=headers,
@@ -506,6 +496,13 @@ def call_openrouter_json(
 
     message = choices[0].get("message", {})
     content = message.get("content") or ""
+
+    if choices[0].get("finish_reason") == "length":
+        raise RuntimeError(
+            f"Output cut off at max_tokens={max_tokens} (finish_reason='length'); "
+            "the claim list would be incomplete. Raise CLAIM_EXTRACTION_MAX_TOKENS "
+            "or CLAIM_REVIEW_MAX_TOKENS."
+        )
 
     if not content.strip():
         print("Warning: OpenRouter returned empty content.")
@@ -937,50 +934,6 @@ def normalize_evidence_scope(
     return "both"
 
 
-def infer_preferred_evidence_scope(
-    *,
-    claim_text: str,
-    claim_type: str,
-    evidence_scope: str,
-) -> str:
-    normalized_text = normalize_for_match(claim_text)
-    appears_patient_specific = any(
-        marker in normalized_text
-        for marker in PATIENT_SPECIFIC_MARKERS
-    )
-    has_general_knowledge_marker = any(
-        marker in normalized_text
-        for marker in GENERAL_MEDICAL_KNOWLEDGE_MARKERS
-    )
-
-    if claim_type == "diagnosis":
-        if not has_general_knowledge_marker:
-            return "patient_record"
-        return "both"
-
-    if (
-        claim_type == "reasoning"
-        and appears_patient_specific
-        and not has_general_knowledge_marker
-        and any(
-            pattern in normalized_text
-            for pattern in PATIENT_RECORD_DIAGNOSIS_PATTERNS
-        )
-    ):
-        return "patient_record"
-
-    if (
-        claim_type == "reasoning"
-        and evidence_scope == "both"
-        and appears_patient_specific
-        and not has_general_knowledge_marker
-        and not has_interpretation_marker(claim_text)
-    ):
-        return "patient_record"
-
-    return evidence_scope
-
-
 def normalize_for_match(text: str) -> str:
     return WHITESPACE_RE.sub(
         " ",
@@ -1222,11 +1175,6 @@ def clean_claim_object(
     evidence_scope = normalize_evidence_scope(
         evidence_scope=raw_claim.get("evidence_scope"),
         claim_type=claim_type,
-    )
-    evidence_scope = infer_preferred_evidence_scope(
-        claim_text=claim_text,
-        claim_type=claim_type,
-        evidence_scope=evidence_scope,
     )
 
     warnings = get_claim_warnings(
@@ -1559,6 +1507,40 @@ def main() -> None:
     if args.max_cases > 0:
         records = records[: args.max_cases]
 
+    extraction_provider = openrouter_provider_routing(extraction_model)
+    review_provider = openrouter_provider_routing(review_model)
+    run_config = build_run_config(
+        "step3_extract_claims",
+        settings={
+            "extraction_model": extraction_model,
+            "review_model": review_model,
+            "extraction_max_tokens": extraction_max_tokens,
+            "review_max_tokens": review_max_tokens,
+            "review_enabled": not args.disable_review,
+            "temperature": 0,
+            "reasoning_enabled": False,
+            "extraction_provider": extraction_provider,
+            "review_provider": review_provider,
+            "environment": environment_snapshot([
+                "CLAIM_EXTRACTION_MODEL",
+                "CLAIM_REVIEW_MODEL",
+                "CLAIM_EXTRACTION_MAX_TOKENS",
+                "CLAIM_REVIEW_MAX_TOKENS",
+                "OPENROUTER_DENY_DATA_COLLECTION",
+                "OPENROUTER_REQUIRE_ZDR",
+            ]),
+        },
+        inputs={
+            "llm_outputs_file": str(args.input),
+            "llm_outputs_sha256_at_start": file_sha256(args.input),
+        },
+    )
+    check_resume_settings(
+        args.output,
+        run_config,
+        allow_change=args.allow_settings_change,
+    )
+
     completed_case_ids = get_completed_case_ids(args.output)
 
     print(f"Loaded {len(records)} LLM outputs.")
@@ -1566,6 +1548,9 @@ def main() -> None:
     print(f"First-pass extraction model: {extraction_model}")
     print(f"Second-pass review model: {review_model}")
     print(f"Second-pass review enabled: {not args.disable_review}")
+    print(f"Extraction provider rules: {extraction_provider or 'none'}")
+    print(f"Review provider rules: {review_provider or 'none'}")
+    print(f"Settings fingerprint: {run_config['settings_fingerprint']}")
 
     session = requests.Session()
 
@@ -1626,6 +1611,7 @@ def main() -> None:
                 model_name=extraction_model,
                 max_tokens=extraction_max_tokens,
                 session=session,
+                provider=extraction_provider,
             )
 
             extraction_content = (
@@ -1682,6 +1668,7 @@ def main() -> None:
                     model_name=review_model,
                     max_tokens=review_max_tokens,
                     session=session,
+                    provider=review_provider,
                 )
 
                 review_content = (
@@ -1727,8 +1714,14 @@ def main() -> None:
 
             output_record = {
                 "case_id": case_id,
+                "run_config": run_config,
+                "source_run_config": record.get("run_config"),
                 "source_model": record.get("model"),
-                "source_model_tag": record.get("model_tag"),
+                # Outputs generated before step2 recorded model_tag still
+                # need the tag, so fall back to the tag this run was given.
+                "source_model_tag": (
+                    record.get("model_tag") or args.model_tag
+                ),
                 "claim_extraction_model": extraction_model,
                 "claim_review_model": (
                     review_model

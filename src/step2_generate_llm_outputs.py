@@ -5,6 +5,15 @@ import time
 from pathlib import Path
 
 import requests
+
+from run_provenance import (
+    build_run_config,
+    check_resume_settings,
+    environment_snapshot,
+    file_sha256,
+    openrouter_provider_routing,
+)
+
 try:
     from dotenv import load_dotenv
 except ModuleNotFoundError:
@@ -53,6 +62,15 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=INPUT_FILE,
         help="Prepared-prompts JSONL produced by step1.",
+    )
+    parser.add_argument(
+        "--allow-settings-change",
+        action="store_true",
+        help=(
+            "Resume into an output file whose existing records were made "
+            "with different settings. Off by default: mixing settings in "
+            "one results file makes them impossible to report."
+        ),
     )
     return parser.parse_args()
 
@@ -121,7 +139,20 @@ def get_completed_case_ids(path: Path):
     return completed
 
 
-def call_openrouter(prompt: str, api_key: str, model_name: str):
+# Recorded alongside every output so a results file always states the
+# decoding settings that produced it.
+GENERATION_PARAMS = {
+    "temperature": 0.2,
+    "max_tokens": 800,
+    "reasoning_enabled": True,
+}
+
+
+class TruncatedOutputError(RuntimeError):
+    """The model hit max_tokens, so its answer is incomplete and must not be scored."""
+
+
+def call_openrouter(prompt: str, api_key: str, model_name: str, provider: dict):
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -136,10 +167,11 @@ def call_openrouter(prompt: str, api_key: str, model_name: str):
             }
         ],
         "reasoning": {
-            "enabled": True
+            "enabled": GENERATION_PARAMS["reasoning_enabled"],
         },
-        "temperature": 0.2,
-        "max_tokens": 800,
+        "temperature": GENERATION_PARAMS["temperature"],
+        "max_tokens": GENERATION_PARAMS["max_tokens"],
+        "provider": provider,
     }
 
     response = requests.post(
@@ -184,12 +216,42 @@ def main():
     )
 
     cases = load_jsonl(args.input)
+    provider = openrouter_provider_routing(model_name)
+    visible_input_versions = sorted({
+        str((case.get("source_metadata") or {}).get("visible_input_version", "unrecorded"))
+        for case in cases
+    })
+    run_config = build_run_config(
+        "step2_generate_llm_outputs",
+        settings={
+            "model": model_name,
+            "generation_params": GENERATION_PARAMS,
+            "openrouter_provider": provider,
+            "environment": environment_snapshot(
+                ["OPENROUTER_DENY_DATA_COLLECTION", "OPENROUTER_REQUIRE_ZDR"]
+            ),
+            # The prompts are this step's fixed input, so a different prompts
+            # file counts as a different configuration.
+            "prepared_prompts_sha256": file_sha256(args.input),
+        },
+        inputs={
+            "prepared_prompts_file": str(args.input),
+            "visible_input_versions": visible_input_versions,
+        },
+    )
+    check_resume_settings(
+        output_file,
+        run_config,
+        allow_change=args.allow_settings_change,
+    )
     completed_case_ids = get_completed_case_ids(output_file)
 
     print(f"Loaded {len(cases)} prepared prompts.")
     print(f"Already completed: {len(completed_case_ids)}")
     print(f"Using model: {model_name} (tag: {model_tag})")
     print(f"Output file: {output_file}")
+    print(f"Provider rules: {provider or 'none'}")
+    print(f"Settings fingerprint: {run_config['settings_fingerprint']}")
 
     for index, case in enumerate(cases, start=1):
         case_id = case["case_id"]
@@ -203,14 +265,26 @@ def main():
         print(f"[{index}/{len(cases)}] Generating output for {case_id}...")
 
         try:
-            raw_response = call_openrouter(prompt, api_key, model_name)
+            raw_response = call_openrouter(prompt, api_key, model_name, provider)
 
-            message = raw_response["choices"][0]["message"]
+            choice = raw_response["choices"][0]
+            message = choice["message"]
+
+            if choice.get("finish_reason") == "length" or not (message.get("content") or "").strip():
+                raise TruncatedOutputError(
+                    f"Output cut off or empty (finish_reason={choice.get('finish_reason')!r}, "
+                    f"max_tokens={GENERATION_PARAMS['max_tokens']}). Not saved, because "
+                    "an incomplete answer would be scored as if it were complete."
+                )
 
             output_record = {
                 "case_id": case_id,
                 "model": model_name,
                 "model_tag": model_tag,
+                "generation_params": GENERATION_PARAMS,
+                "run_config": run_config,
+                "openrouter_provider": raw_response.get("provider"),
+                "finish_reason": choice.get("finish_reason"),
                 "visible_input": case.get("visible_input"),
                 "hidden_evidence": case.get("hidden_evidence"),
                 "prompt": prompt,
@@ -235,6 +309,7 @@ def main():
                 "model": model_name,
                 "model_tag": model_tag,
                 "error": str(error),
+                "settings_fingerprint": run_config["settings_fingerprint"],
             }
 
             append_jsonl(

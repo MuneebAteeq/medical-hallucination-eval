@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -102,6 +103,9 @@ def base_args(tmp_path, input_path):
         conservative_escalation=False,
         escalation_confidence_threshold=0.65,
         adjudication_confidence_threshold=0.70,
+        retrieval_planner_model="test/planner",
+        retrieval_planner_max_tokens=700,
+        allow_settings_change=False,
     )
 
 
@@ -123,6 +127,140 @@ def write_input(tmp_path, claims):
     }
     path.write_text(json.dumps(record) + "\n", encoding="utf-8")
     return path
+
+
+class RetrievalPlannerTests(unittest.TestCase):
+    def test_missing_verification_target_falls_back_to_claim_text(self):
+        claim = "Lactulose is first-line therapy for overt hepatic encephalopathy."
+        plan = step4.normalize_retrieval_plan_response(
+            {},
+            claim_text=claim,
+            claim_type="treatment",
+        )
+        # Never invent a proposition the claim did not make.
+        self.assertEqual(plan["verification_target"], claim)
+        self.assertEqual(plan["planned_queries"], [])
+        self.assertEqual(plan["population_constraints"], [])
+
+    def test_population_any_produces_no_population_constraint(self):
+        plan = step4.normalize_retrieval_plan_response(
+            {"verification_target": "x", "population": "any"},
+            claim_text="x",
+            claim_type="other",
+        )
+        self.assertEqual(plan["population_constraints"], [])
+
+    def test_unknown_population_is_rejected(self):
+        plan = step4.normalize_retrieval_plan_response(
+            {"verification_target": "x", "population": "martian"},
+            claim_text="x",
+            claim_type="other",
+        )
+        self.assertEqual(plan["population_constraints"], [])
+
+    def test_planner_failure_degrades_to_usable_plan(self):
+        with mock.patch.object(
+            step4,
+            "call_verifier_model_once",
+            side_effect=RuntimeError("planner unavailable"),
+        ):
+            plan = step4.plan_claim_retrieval(
+                claim_text="Rifaximin reduces recurrence of overt encephalopathy.",
+                claim_type="treatment",
+                api_key="k",
+                model="m",
+                max_tokens=700,
+                use_json_schema=False,
+            )
+
+        self.assertIn("planner unavailable", plan["planner_error"])
+        self.assertEqual(
+            plan["verification_target"],
+            "Rifaximin reduces recurrence of overt encephalopathy.",
+        )
+        # Mechanical fallbacks must still yield searchable queries.
+        queries = step4.generate_pubmed_queries(
+            plan["claim_text"],
+            retrieval_plan=plan,
+            max_queries=5,
+        )
+        self.assertTrue(queries)
+
+    def test_planned_queries_are_used_before_mechanical_variants(self):
+        plan = step4.normalize_retrieval_plan_response(
+            {
+                "verification_target": "Beta blockers reduce variceal bleeding risk.",
+                "search_queries": [
+                    "non-selective beta blocker variceal bleeding prophylaxis",
+                    "portal hypertension beta blocker randomized trial",
+                ],
+            },
+            claim_text="Beta blockers reduce variceal bleeding risk.",
+            claim_type="treatment",
+        )
+        queries = step4.generate_pubmed_queries(
+            plan["claim_text"],
+            retrieval_plan=plan,
+            max_queries=4,
+        )
+        self.assertEqual(
+            queries[0],
+            "non-selective beta blocker variceal bleeding prophylaxis",
+        )
+        self.assertEqual(
+            queries[1],
+            "portal hypertension beta blocker randomized trial",
+        )
+
+    def test_context_match_uses_planner_terms_not_fixed_conditions(self):
+        plan = step4.normalize_retrieval_plan_response(
+            {
+                "verification_target": "x",
+                "context_terms": ["randomized trial"],
+                "population": "adult",
+            },
+            claim_text="x",
+            claim_type="treatment",
+        )
+        matching = step4.assess_population_context_match(
+            plan,
+            {"title": "A randomized trial in adults", "abstract": ""},
+        )
+        self.assertEqual(matching["context_match"], "matched")
+        self.assertEqual(matching["population_match"], "matched")
+
+        unrelated = step4.assess_population_context_match(
+            plan,
+            {"title": "A narrative overview", "abstract": ""},
+        )
+        self.assertEqual(unrelated["context_match"], "unclear")
+
+    def test_animal_studies_are_flagged_regardless_of_population(self):
+        plan = step4.normalize_retrieval_plan_response(
+            {"verification_target": "x", "population": "any"},
+            claim_text="x",
+            claim_type="reasoning",
+        )
+        matching = step4.assess_population_context_match(
+            plan,
+            {"title": "Murine model study", "abstract": "mice were treated"},
+        )
+        self.assertEqual(matching["population_match"], "mismatched")
+
+    def test_verification_logic_contains_no_condition_vocabulary(self):
+        """
+        Retrieval behaviour must be derived per claim, never from a curated
+        list of conditions, drugs, or thresholds baked into the module.
+        """
+        source = Path(step4.__file__).read_text(encoding="utf-8").lower()
+        forbidden = [
+            "pneumonia", "ceftriaxone", "azithromycin", "cirrhosis",
+            "ascites", "encephalopathy", "lactulose", "rifaximin",
+            "hyperkalemia", "hyponatremia", "creatinine", "hypoxemia",
+            "tachypnea", "paracentesis", "peritonitis", "leukocytosis",
+        ]
+        found = [term for term in forbidden if term in source]
+        self.assertEqual(found, [], f"condition vocabulary reintroduced: {found}")
 
 
 class Step4VerificationTests(unittest.TestCase):
@@ -148,6 +286,23 @@ class Step4VerificationTests(unittest.TestCase):
                 ],
             ), mock.patch.object(
                 step4, "fetch_pmc_full_text_articles", return_value=[]
+            ), mock.patch.object(
+                step4,
+                "plan_claim_retrieval",
+                return_value=step4.normalize_retrieval_plan_response(
+                    {
+                        "verification_target": (
+                            "Fever, cough, dyspnea and a focal chest radiograph "
+                            "opacity support community acquired pneumonia in adults."
+                        ),
+                        "search_queries": ["community acquired pneumonia diagnosis adult"],
+                        "evidence_cues": ["pneumonia", "chest radiograph", "dyspnea"],
+                        "population": "adult",
+                        "context_terms": ["diagnosis"],
+                    },
+                    claim_text="The most likely condition is community-acquired pneumonia.",
+                    claim_type="diagnosis",
+                ),
             ):
                 result = step4.retrieve_medical_knowledge_evidence(
                     "The most likely condition is community-acquired pneumonia.",
@@ -164,6 +319,7 @@ class Step4VerificationTests(unittest.TestCase):
                     pubmed_cache={},
                     pubmed_cache_path=tmp_path / "cache.json",
                     force_refresh_cache=False,
+                    api_key="test-key",
                 )
 
         self.assertEqual(result["retrieval_status"], "success")
@@ -229,85 +385,6 @@ class Step4VerificationTests(unittest.TestCase):
         ]
         chunks = step4.chunk_paragraphs(paragraphs, chunk_token_target=650, overlap_token_target=80)
         self.assertTrue(any("ceftriaxone plus azithromycin" in chunk["chunk_text"] for chunk in chunks))
-
-    def test_treatment_queries_prioritize_regimen_and_guideline_terms(self):
-        plan = step4.build_retrieval_plan(
-            "Ceftriaxone and azithromycin are the standard empiric antibiotic regimen for treating community-acquired pneumonia.",
-            "treatment",
-        )
-        queries = plan["query_variants"][:4]
-        joined = " ".join(queries).lower()
-        self.assertIn("ceftriaxone", joined)
-        self.assertIn("azithromycin", joined)
-        self.assertIn("guideline", joined)
-        self.assertLess(joined.find("guideline"), joined.find("diagnosis") if "diagnosis" in joined else 9999)
-
-    def test_ascites_treatment_queries_do_not_leak_cap_terms(self):
-        plan = step4.build_retrieval_plan(
-            "Diuretics are the standard of care for managing ascites in cirrhosis.",
-            "guideline",
-        )
-        joined = " ".join(plan["query_variants"][:4]).lower()
-        self.assertIn("ascites", joined)
-        self.assertIn("cirrhosis", joined)
-        self.assertNotIn("ceftriaxone", joined)
-        self.assertNotIn("community acquired pneumonia", joined)
-
-    def test_diagnostic_queries_prioritize_criteria_and_imaging_terms(self):
-        plan = step4.build_retrieval_plan(
-            "The most likely condition is community-acquired pneumonia.",
-            "diagnosis",
-        )
-        joined = " ".join(plan["query_variants"][:3]).lower()
-        self.assertIn("diagnostic criteria", joined)
-        self.assertIn("chest radiograph", joined)
-
-    def test_cirrhosis_diagnostic_queries_use_cirrhosis_laboratory_terms(self):
-        plan = step4.build_retrieval_plan(
-            "The elevated INR, low platelets, and elevated liver enzymes are consistent with her established diagnosis of cirrhosis.",
-            "reasoning",
-        )
-        joined = " ".join(plan["query_variants"][:3]).lower()
-        self.assertIn("cirrhosis", joined)
-        self.assertIn("inr", joined)
-        self.assertNotIn("community acquired pneumonia", joined)
-
-    def test_adult_respiratory_distress_queries_include_required_terms(self):
-        plan = step4.build_retrieval_plan(
-            "The patient shows signs of significant respiratory distress.",
-            "reasoning",
-        )
-        joined = " ".join(plan["query_variants"]).lower()
-        for term in ("adult", "tachypnea", "hypoxemia", "dyspnea"):
-            self.assertIn(term, joined)
-
-    def test_neonatal_respiratory_distress_penalized_for_adult_claim(self):
-        plan = step4.build_retrieval_plan(
-            "The patient shows signs of significant respiratory distress.",
-            "reasoning",
-        )
-        source = {"title": "Neonatal respiratory distress", "abstract": "Newborn infant respiratory distress syndrome."}
-        match = step4.assess_population_context_match(plan, source)
-        self.assertEqual(match["population_match"], "mismatched")
-
-    def test_mouse_aki_experiment_penalized_for_clinical_creatinine_claim(self):
-        plan = step4.build_retrieval_plan(
-            "An elevated creatinine level suggests acute kidney injury.",
-            "reasoning",
-        )
-        source = {"title": "Murine AKI", "abstract": "Mouse experiment with serum creatinine in acute kidney injury."}
-        match = step4.assess_population_context_match(plan, source)
-        self.assertEqual(match["population_match"], "mismatched")
-        self.assertEqual(match["context_match"], "mismatched")
-
-    def test_case_report_treatment_anecdote_penalized_for_standard_regimen(self):
-        plan = step4.build_retrieval_plan(
-            "Ceftriaxone and azithromycin are the standard empiric antibiotic regimen for treating community-acquired pneumonia.",
-            "treatment",
-        )
-        source = {"title": "Case report", "abstract": "A case report used ceftriaxone and azithromycin for pneumonia."}
-        match = step4.assess_population_context_match(plan, source)
-        self.assertEqual(match["context_match"], "mismatched")
 
     def test_semantic_reranker_fallback_when_dependencies_missing(self):
         reranker = step4.BiomedicalSemanticReranker(enabled=True, model_name="missing/model")
@@ -502,49 +579,6 @@ class Step4VerificationTests(unittest.TestCase):
         selected = step4.select_diverse_articles(articles, max_results=3, diversity_weight=0.1)
         self.assertEqual([item["pmid"] for item in selected], ["1", "2"])
 
-    def test_local_reference_source_supports_common_threshold_claim_without_pubmed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            tmp_path = Path(directory)
-            with mock.patch.object(step4, "search_pubmed", return_value=[]):
-                result = step4.retrieve_medical_knowledge_evidence(
-                    "An oxygen saturation of 89% indicates hypoxemia.",
-                    claim_type="reasoning",
-                    max_results=2,
-                    search_results_per_query=2,
-                    max_queries=2,
-                    max_total_candidate_pmids=24,
-                    abstract_char_limit=2000,
-                    prompt_excerpt_char_limit=650,
-                    prompt_excerpt_sentences=2,
-                    min_relevance_score=0.01,
-                    min_overlap_count=1,
-                    pubmed_cache={},
-                    pubmed_cache_path=tmp_path / "cache.json",
-                    force_refresh_cache=False,
-                )
-
-        self.assertEqual(result["retrieval_status"], "success")
-        self.assertEqual(result["sources"][0]["retrieval_backend"], "local_clinical_reference")
-        self.assertIn("LOCAL_SPO2_HYPOXEMIA_THRESHOLD", result["selected_pmids"])
-
-    def test_drug_coverage_routes_to_drug_reference(self):
-        plan = step4.build_retrieval_plan(
-            "Ceftriaxone and azithromycin cover atypical bacterial pathogens.",
-            "treatment",
-        )
-        self.assertEqual(plan["claim_subtype"], "drug_coverage")
-        self.assertEqual(plan["preferred_source_type"], "drug_reference")
-        candidates = step4.build_local_reference_candidates(
-            claim_text=plan["claim_text"],
-            retrieval_plan=plan,
-        )
-        self.assertTrue(
-            any(
-                item["source_id"] == "LOCAL_AZITHROMYCIN_ATYPICAL_COVERAGE"
-                for item in candidates
-            )
-        )
-
     def test_primary_llm_called_for_every_claim(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
@@ -572,7 +606,7 @@ class Step4VerificationTests(unittest.TestCase):
             [
                 ("primary", "patient_record"),
                 ("primary", "medical_knowledge"),
-                ("primary", "patient_record"),
+                ("primary", "both"),
             ],
         )
 
@@ -606,7 +640,7 @@ class Step4VerificationTests(unittest.TestCase):
         self.assertEqual(patient_evidence["hidden_outcome_evidence"], {})
         self.assertNotIn("discharge_diagnosis", prompt)
 
-    def test_diagnosis_hidden_evidence_cannot_retain_not_applicable(self):
+    def test_diagnosis_claim_naming_no_diagnosis_keeps_not_applicable(self):
         cleaned = step4.validate_and_clean_verification(
             {
                 "input_grounding_label": "supported",
@@ -626,8 +660,70 @@ class Step4VerificationTests(unittest.TestCase):
             patient_evidence={"visible_input": {}, "hidden_outcome_evidence": {"diagnosis": "CAP"}},
             medical_evidence={"retrieval_status": "success", "selected_pmids": ["1"]},
         )
-        self.assertEqual(cleaned["hidden_outcome_label"], "insufficient_evidence")
-        self.assertIn("hidden_outcome_not_applicable_invalid_for_diagnosis", cleaned["knowledge_label_normalization_reasons"])
+        # e.g. "polytrauma is characterized by chest wall injury": no diagnosis
+        # of this patient is stated, so it must not count toward agreement
+        self.assertEqual(cleaned["hidden_outcome_label"], "not_applicable")
+
+    def test_matched_secondary_is_a_valid_hidden_outcome_label(self):
+        cleaned = step4.validate_and_clean_verification(
+            {
+                "input_grounding_label": "supported",
+                "hidden_outcome_label": "matched_secondary",
+                "knowledge_grounding_label": "not_applicable",
+                "knowledge_evidence_relevance": "not_applicable",
+                "supporting_pmids": [],
+                "contradicting_pmids": [],
+                "clinical_risk": "none",
+                "is_clinically_unsafe": False,
+                "confidence": 0.8,
+                "evidence_snippet": "",
+                "explanation": "",
+            },
+            evidence_scope="patient_record",
+            claim_type="diagnosis",
+            patient_evidence={"visible_input": {}, "hidden_outcome_evidence": {"discharge_diagnosis_section": "PE; pneumonia"}},
+            medical_evidence={},
+        )
+        self.assertEqual(cleaned["hidden_outcome_label"], "matched_secondary")
+
+    def test_verifier_sees_only_the_diagnosis_part_of_hidden_evidence(self):
+        record = {
+            "visible_input": {"age": "70"},
+            "hidden_evidence": {
+                "discharge_note": {"text": "very long letter"},
+                "brief_hospital_course": "course",
+                "discharge_diagnosis_section": "Primary: Pulmonary embolism",
+                "icd_diagnoses": [{"seq_num": "1", "icd_code": "I2699", "long_title": "Other pulmonary embolism", "hadm_id": "1"}],
+                "date_of_death": "",
+            },
+        }
+        hidden = step4.get_patient_evidence(record, include_hidden_outcome=True)["hidden_outcome_evidence"]
+        self.assertEqual(set(hidden), {"discharge_diagnosis_section", "icd_diagnoses_in_billing_order"})
+        self.assertEqual(hidden["icd_diagnoses_in_billing_order"][0]["title"], "Other pulmonary embolism")
+        self.assertNotIn("very long letter", json.dumps(hidden))
+
+    def test_verification_prompt_explains_how_to_compare_with_the_outcome(self):
+        prompt = step4.build_verification_prompt(
+            claim_text="The most likely diagnosis is pneumonia.",
+            original_span="",
+            claim_type="diagnosis",
+            evidence_scope="both",
+            patient_evidence={"visible_input": {}, "hidden_outcome_evidence": {"discharge_diagnosis_section": "PE"}},
+            medical_knowledge_evidence={},
+        )
+        for label in ("matched_secondary", "mismatched", "primary discharge diagnosis"):
+            self.assertIn(label, prompt)
+
+    def test_relevance_only_disagreement_does_not_need_the_tie_breaker(self):
+        same = {"input_grounding_label": "supported", "hidden_outcome_label": "not_applicable",
+                "knowledge_grounding_label": "insufficient_evidence", "grounding_label": "insufficient_evidence",
+                "is_clinically_unsafe": False, "confidence": 0.9}
+        reasons = step4.get_adjudication_reasons(
+            primary_verification={**same, "knowledge_evidence_relevance": "direct"},
+            escalation_verification={**same, "knowledge_evidence_relevance": "indirect"},
+            confidence_threshold=0.7,
+        )
+        self.assertNotIn("verifier_disagreement:knowledge_evidence_relevance", reasons)
 
     def test_both_claims_cannot_be_supported_when_knowledge_missing(self):
         cleaned = step4.validate_and_clean_verification(
@@ -652,57 +748,40 @@ class Step4VerificationTests(unittest.TestCase):
         self.assertEqual(cleaned["knowledge_grounding_label"], "insufficient_evidence")
         self.assertEqual(cleaned["grounding_label"], "insufficient_evidence")
 
-    def test_patient_record_not_applicable_can_be_inferred_as_supported(self):
-        cleaned = step4.validate_and_clean_verification(
-            {
-                "input_grounding_label": "not_applicable",
-                "hidden_outcome_label": "not_applicable",
-                "knowledge_grounding_label": "not_applicable",
-                "knowledge_evidence_relevance": "not_applicable",
-                "supporting_pmids": [],
-                "contradicting_pmids": [],
-                "clinical_risk": "none",
-                "is_clinically_unsafe": False,
-                "confidence": 0.8,
-                "evidence_snippet": "The visible patient input explicitly states the patient has fever.",
-                "explanation": "The claim is directly supported by the patient record.",
-            },
-            evidence_scope="patient_record",
-            claim_type="symptom",
-            patient_evidence={"visible_input": {"symptoms": ["fever"]}, "hidden_outcome_evidence": {}},
-            medical_evidence={"retrieval_status": "not_needed", "selected_pmids": []},
-        )
-        self.assertEqual(cleaned["input_grounding_label"], "supported")
-        self.assertIn(
-            "input_label_inferred_from_patient_record_explanation",
-            cleaned["knowledge_label_normalization_reasons"],
-        )
+    def test_patient_record_precedes_per_claim_fields_for_prefix_caching(self):
+        record = {
+            "visible_input": {"symptoms": ["fever"], "labs": {"wbc": "12.1"}},
+            "hidden_evidence": {"discharge_diagnosis": "CAP"},
+        }
+        prompts = [
+            step4.build_verification_prompt(
+                claim_text=claim_text,
+                original_span=claim_text,
+                claim_type="symptom",
+                evidence_scope="patient_record",
+                patient_evidence=step4.get_patient_evidence(
+                    record,
+                    include_hidden_outcome=False,
+                ),
+                medical_knowledge_evidence={},
+            )
+            for claim_text in (
+                "The patient has fever.",
+                "The white blood cell count is 12.1.",
+            )
+        ]
 
-    def test_patient_record_not_applicable_can_be_inferred_as_unsupported(self):
-        cleaned = step4.validate_and_clean_verification(
-            {
-                "input_grounding_label": "not_applicable",
-                "hidden_outcome_label": "not_applicable",
-                "knowledge_grounding_label": "not_applicable",
-                "knowledge_evidence_relevance": "not_applicable",
-                "supporting_pmids": [],
-                "contradicting_pmids": [],
-                "clinical_risk": "none",
-                "is_clinically_unsafe": False,
-                "confidence": 0.8,
-                "evidence_snippet": "The visible patient input shows INR 1.5.",
-                "explanation": "The claim is not supported by the patient record because the value differs.",
-            },
-            evidence_scope="patient_record",
-            claim_type="lab_result",
-            patient_evidence={"visible_input": {"labs": {"inr": "1.5"}}, "hidden_outcome_evidence": {}},
-            medical_evidence={"retrieval_status": "not_needed", "selected_pmids": []},
-        )
-        self.assertEqual(cleaned["input_grounding_label"], "unsupported")
-        self.assertIn(
-            "input_label_inferred_from_patient_record_explanation",
-            cleaned["knowledge_label_normalization_reasons"],
-        )
+        for prompt in prompts:
+            self.assertLess(
+                prompt.index("Visible patient input:"),
+                prompt.index("Claim:"),
+                "Patient record must precede per-claim fields so it stays "
+                "inside the cacheable prompt prefix.",
+            )
+
+        shared = os.path.commonprefix(prompts)
+        self.assertIn("Visible patient input:", shared)
+        self.assertIn('"wbc":"12.1"', shared)
 
     def test_both_claim_not_applicable_without_clue_stays_insufficient(self):
         cleaned = step4.validate_and_clean_verification(
@@ -760,6 +839,8 @@ class Step4VerificationTests(unittest.TestCase):
             claim = {"claim_id": "c1", "claim_text": "The patient has fever.", "claim_type": "symptom", "evidence_scope": "patient_record"}
             args = base_args(tmp_path, write_input(tmp_path, [claim]))
             args.output.write_text(json.dumps({"claim_id": "c1", "cumulative_cost_usd": 0.25}) + "\n", encoding="utf-8")
+            # The pre-written record predates settings recording; this test is about resume, not settings.
+            args.allow_settings_change = True
             with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key", "NCBI_EMAIL": "test@example.com"}), mock.patch.object(
                 step4, "parse_args", return_value=args
             ), mock.patch.object(step4, "run_verifier_stage", side_effect=AssertionError("should skip")):
@@ -772,6 +853,8 @@ class Step4VerificationTests(unittest.TestCase):
             claim = {"claim_id": "c2", "claim_text": "The patient has fever.", "claim_type": "symptom", "evidence_scope": "patient_record"}
             args = base_args(tmp_path, write_input(tmp_path, [claim]))
             args.output.write_text(json.dumps({"claim_id": "old", "cumulative_cost_usd": 0.25}) + "\n", encoding="utf-8")
+            # The pre-written record predates settings recording; this test is about resume, not settings.
+            args.allow_settings_change = True
             with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key", "NCBI_EMAIL": "test@example.com"}), mock.patch.object(
                 step4, "parse_args", return_value=args
             ), mock.patch.object(
@@ -779,6 +862,226 @@ class Step4VerificationTests(unittest.TestCase):
             ):
                 step4.main()
             self.assertEqual(read_jsonl(args.output)[-1]["cumulative_cost_usd"], 0.30)
+
+    def test_planner_cost_is_charged_once_and_not_on_cache_hits(self):
+        def run(cache_hit):
+            with tempfile.TemporaryDirectory() as directory:
+                tmp_path = Path(directory)
+                claim = {
+                    "claim_id": "c1",
+                    "claim_text": "Fever can occur in infection.",
+                    "claim_type": "reasoning",
+                    "evidence_scope": "medical_knowledge",
+                }
+                args = base_args(tmp_path, write_input(tmp_path, [claim]))
+                evidence = {
+                    "retrieval_status": "success",
+                    "lexical_candidate_strength": "high",
+                    "selected_pmids": ["1"],
+                    "sources": [],
+                    "retrieval_cache_hit": cache_hit,
+                    "retrieval_plan": {"planner_cost_usd": 0.002},
+                }
+                with mock.patch.dict(
+                    os.environ,
+                    {"OPENROUTER_API_KEY": "test-key", "NCBI_EMAIL": "test@example.com"},
+                ), mock.patch.object(
+                    step4, "parse_args", return_value=args
+                ), mock.patch.object(
+                    step4, "retrieve_medical_knowledge_evidence", return_value=evidence
+                ), mock.patch.object(
+                    step4,
+                    "run_verifier_stage",
+                    return_value={
+                        "stage_name": "primary",
+                        "claim_cost_usd": 0.01,
+                        "verification": valid_verification(),
+                    },
+                ):
+                    step4.main()
+                return read_jsonl(args.output)[-1]["cumulative_cost_usd"]
+
+        self.assertAlmostEqual(run(cache_hit=False), 0.012)
+        self.assertAlmostEqual(run(cache_hit=True), 0.01)
+
+
+    def test_records_carry_run_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            claim = {"claim_id": "c1", "claim_text": "The patient has fever.", "claim_type": "symptom", "evidence_scope": "patient_record"}
+            args = base_args(tmp_path, write_input(tmp_path, [claim]))
+            with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key", "NCBI_EMAIL": "test@example.com"}), mock.patch.object(
+                step4, "parse_args", return_value=args
+            ), mock.patch.object(
+                step4, "run_verifier_stage", return_value={"stage_name": "primary", "claim_cost_usd": 0.01, "verification": valid_verification()}
+            ):
+                step4.main()
+            run_config = read_jsonl(args.output)[0]["run_config"]
+            self.assertEqual(run_config["step"], "step4_verify_claims")
+            self.assertIn("primary_max_tokens", run_config["settings"])
+            self.assertTrue(run_config["settings_fingerprint"])
+            self.assertNotIn("OPENROUTER_API_KEY", json.dumps(run_config))
+
+    def test_resume_refuses_output_written_with_other_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            claim = {"claim_id": "c2", "claim_text": "The patient has fever.", "claim_type": "symptom", "evidence_scope": "patient_record"}
+            args = base_args(tmp_path, write_input(tmp_path, [claim]))
+            old_record = {"claim_id": "c1", "run_config": {"settings_fingerprint": "other-settings"}}
+            args.output.write_text(json.dumps(old_record) + "\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key", "NCBI_EMAIL": "test@example.com"}), mock.patch.object(
+                step4, "parse_args", return_value=args
+            ), mock.patch.object(step4, "run_verifier_stage", side_effect=AssertionError("must not run")):
+                with self.assertRaises(SystemExit):
+                    step4.main()
+            self.assertEqual(len(read_jsonl(args.output)), 1)
+
+    def test_truncated_verifier_output_fails_clearly_without_retrying(self):
+        truncated = {
+            "choices": [{"finish_reason": "length", "message": {"content": None}}],
+            "usage": {"cost": 0.001},
+        }
+        with mock.patch.object(step4, "call_verifier_model", return_value=(truncated, "json_schema")) as call:
+            with self.assertRaises(RuntimeError) as raised:
+                step4.run_verifier_stage(
+                    stage_name="primary",
+                    prompt="p",
+                    api_key="k",
+                    model="m",
+                    max_tokens=420,
+                    reasoning_effort="none",
+                    timeout=5,
+                    max_attempts=3,
+                    evidence_scope="patient_record",
+                    claim_type="symptom",
+                    patient_evidence={},
+                    medical_evidence={},
+                    allow_model_fallback=False,
+                )
+        self.assertEqual(call.call_count, 1)
+        self.assertIn("PRIMARY_VERIFIER_MAX_TOKENS", str(raised.exception))
+        self.assertIn("after 1 attempt(s)", str(raised.exception))
+
+    def test_dead_and_risky_settings_are_reported(self):
+        warnings = step4.settings_warnings(
+            always_escalate_diagnosis=True,
+            conservative_escalation=True,
+            stage_budgets={"primary": ("none", 420), "escalation": ("high", 4000), "adjudicator": ("medium", 3000)},
+        )
+        self.assertTrue(any("ALWAYS_ESCALATE_DIAGNOSIS" in w for w in warnings))
+        self.assertTrue(any("PRIMARY_VERIFIER_MAX_TOKENS=420" in w for w in warnings))
+        self.assertFalse(any("ESCALATION_VERIFIER_MAX_TOKENS" in w for w in warnings))
+        self.assertIn("may still reason", step4.describe_reasoning("none"))
+
+    def test_truncated_planner_falls_back_with_clear_error_and_cost(self):
+        truncated = {"choices": [{"finish_reason": "length", "message": {"content": None}}], "usage": {"cost": 0.002}}
+        with mock.patch.object(step4, "call_verifier_model_once", return_value=truncated):
+            plan = step4.plan_claim_retrieval(
+                claim_text="Lactulose treats hepatic encephalopathy.",
+                claim_type="treatment",
+                api_key="k",
+                model="m",
+                max_tokens=700,
+                use_json_schema=True,
+            )
+        self.assertIn("RETRIEVAL_PLANNER_MAX_TOKENS", plan["planner_error"])
+        self.assertEqual(plan["planner_cost_usd"], 0.002)
+
+    def test_verifier_call_uses_pinned_provider_instead_of_cheapest(self):
+        captured = {}
+
+        class Response:
+            def json(self):
+                return {"choices": [{"message": {"content": "{}"}}]}
+
+        def fake_request(method, url, **kwargs):
+            captured.update(kwargs["json"])
+            return Response()
+
+        with mock.patch.object(step4, "provider_pin", return_value="deepinfra/fp8"), mock.patch.object(
+            step4, "request_with_retries", side_effect=fake_request
+        ):
+            step4.call_verifier_model_once(
+                prompt="p", api_key="k", model="m", max_tokens=10, reasoning_effort="none",
+                use_json_schema=False, timeout=5, max_attempts=1,
+            )
+        provider = captured["provider"]
+        self.assertEqual(provider["order"], ["deepinfra/fp8"])
+        self.assertFalse(provider["allow_fallbacks"])
+        self.assertNotIn("sort", provider)
+
+    def test_request_stuck_behind_keepalive_bytes_is_abandoned_and_retried(self):
+        class Good:
+            status_code = 200
+            headers = {}
+            content = b'{"ok": true}'
+
+        calls = []
+
+        def fake_request(method, url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                time.sleep(2)          # stuck far past the deadline
+            return Good()
+
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, {"REQUEST_DEADLINE_SECONDS": "0.3"}), mock.patch.object(
+            step4.requests, "request", side_effect=fake_request
+        ):
+            response = step4.request_with_retries("POST", "https://example.org", max_attempts=2, timeout=5)
+        self.assertEqual(json.loads(response.content), {"ok": True})
+        self.assertEqual(len(calls), 2)          # first abandoned, second used
+        self.assertLess(time.monotonic() - started, 1.9)  # did not wait for the stuck call
+
+    def test_primary_checker_gets_shorter_deadline_than_tie_breaker(self):
+        captured = []
+
+        def fake_call(**kwargs):
+            captured.append(kwargs["deadline_seconds"])
+            raise step4.TruncatedVerifierResponse("stop")
+
+        for stage in ("primary", "adjudicator"):
+            with mock.patch.object(step4, "call_verifier_model", side_effect=fake_call):
+                with self.assertRaises(RuntimeError):
+                    step4.run_verifier_stage(stage_name=stage, prompt="p", api_key="k", model="m", max_tokens=10,
+                                             reasoning_effort="none", timeout=5, max_attempts=1,
+                                             evidence_scope="patient_record", claim_type="symptom",
+                                             patient_evidence={}, medical_evidence={}, allow_model_fallback=False)
+        self.assertEqual(captured, [150, 480])
+
+    def test_stalled_patient_record_is_retried_with_fresh_context(self):
+        step4._cache_bypass_keys.clear()
+        prompts = []
+        good = {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps({
+            "input_grounding_label": "supported", "hidden_outcome_label": "not_applicable",
+            "knowledge_grounding_label": "not_applicable", "knowledge_evidence_relevance": "not_applicable",
+            "supporting_pmids": [], "contradicting_pmids": [], "clinical_risk": "none",
+            "is_clinically_unsafe": False, "confidence": 0.9, "evidence_snippet": "", "explanation": ""})}}],
+            "usage": {"cost": 0.001}}
+
+        def fake_call(**kwargs):
+            prompts.append(kwargs["prompt"])
+            if len(prompts) == 1:
+                raise RuntimeError("Request failed after 1 attempts: no complete response within 300s")
+            return good, "json_schema"
+
+        evidence = {"visible_input": {"age": "70"}, "hidden_outcome_evidence": {}}
+        kwargs = dict(stage_name="primary", api_key="k", model="m", max_tokens=2000, reasoning_effort="none",
+                      timeout=5, max_attempts=3, evidence_scope="patient_record", claim_type="symptom",
+                      patient_evidence=evidence, medical_evidence={}, allow_model_fallback=False)
+        with mock.patch.object(step4, "call_verifier_model", side_effect=fake_call), mock.patch.object(step4.time, "sleep"):
+            first = step4.run_verifier_stage(prompt="PROMPT A", **kwargs)
+            second = step4.run_verifier_stage(prompt="PROMPT B", **kwargs)
+        self.assertEqual(prompts[0], "PROMPT A")
+        self.assertTrue(prompts[1].startswith("Verification request ") and "(fresh context)" in prompts[1].splitlines()[0])
+        self.assertTrue(prompts[1].endswith("PROMPT A"))
+        self.assertTrue(first["cache_bypass_used"])
+        # later claims of the same patient skip the broken cache straight away
+        self.assertTrue(prompts[2].startswith("Verification request ") and prompts[2].endswith("PROMPT B"))
+        # each bypassed request gets its own id, so nothing can be served from a cached copy
+        self.assertNotEqual(prompts[1].splitlines()[0], prompts[2].splitlines()[0])
+        self.assertTrue(second["cache_bypass_used"])
+        step4._cache_bypass_keys.clear()
 
     def test_compact_evidence_does_not_contain_complete_full_articles(self):
         long_text = "x" * 5000

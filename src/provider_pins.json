@@ -1,0 +1,8 @@
+{
+  "_note": "Which OpenRouter provider serves each model. Fixed per model so every call runs on the same servers at the same precision; unpinned models go to the cheapest provider, which is often a compressed (fp4) copy. Values are OpenRouter provider tags. Changing this file changes the settings fingerprint of later runs.",
+  "deepseek/deepseek-v4.1-flash-1017": "deepinfra/fp8",
+  "deepseek/deepseek-v4-pro-0813": "deepinfra/fp8",
+  "qwen/qwen3.6-35b-a3b": "deepinfra/fp8",
+  "qwen/qwen3.8-max-0902": "alibaba",
+  "google/gemini-3.1-flash-lite": "google-vertex/global"
+}

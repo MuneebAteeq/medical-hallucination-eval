@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
+import signal
+import hashlib
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
 import math
@@ -9,11 +12,20 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 import xml.etree.ElementTree as ET
 
 import requests
+
+from run_provenance import (
+    build_run_config,
+    check_resume_settings,
+    environment_snapshot,
+    file_sha256,
+    provider_pin,
+)
 try:
     from dotenv import load_dotenv
 except ModuleNotFoundError:
@@ -50,6 +62,10 @@ DEFAULT_ESCALATION_MODEL = "deepseek/deepseek-v4-pro"
 
 # Deferred by default so the main run cannot be blocked by a slow model.
 DEFAULT_ADJUDICATOR_MODEL = "qwen/qwen3-max-thinking"
+
+# Plans retrieval for each externally-grounded claim. Fixed across subject
+# models so the comparison between subject models stays controlled.
+DEFAULT_RETRIEVAL_PLANNER_MODEL = "deepseek/deepseek-v4-flash"
 DEFAULT_PRIMARY_FALLBACK_MODELS: tuple[str, ...] = ()
 DEFAULT_ESCALATION_FALLBACK_MODELS: tuple[str, ...] = ()
 DEFAULT_ADJUDICATOR_FALLBACK_MODELS: tuple[str, ...] = ()
@@ -83,8 +99,13 @@ ALLOWED_GROUNDING_LABELS = {
     "not_applicable",
 }
 
+# Bumped whenever the verification or adjudication instructions change, so a
+# results file can never mix verdicts made under different instructions.
+VERIFICATION_PROMPT_VERSION = "verify-v2-hidden-outcome-rules"
+
 ALLOWED_HIDDEN_OUTCOME_LABELS = {
     "matched",
+    "matched_secondary",
     "mismatched",
     "insufficient_evidence",
     "not_applicable",
@@ -102,6 +123,13 @@ ALLOWED_KNOWLEDGE_RELEVANCE_LABELS = {
     "indirect",
     "none",
     "not_applicable",
+}
+
+ALLOWED_PLAN_POPULATIONS = {
+    "adult",
+    "pediatric",
+    "neonatal",
+    "any",
 }
 
 
@@ -142,85 +170,6 @@ GENERIC_RETRIEVAL_WORDS = {
     "history", "known", "new", "onset",
 }
 
-PHRASE_REPLACEMENTS = {
-    "shortness of breath": "dyspnea",
-    "elevated respiratory rate": "tachypnea",
-    "increased respiratory rate": "tachypnea",
-    "high respiratory rate": "tachypnea",
-    "white blood cell count": "leukocyte count",
-    "community-acquired pneumonia": "community acquired pneumonia",
-    "acute kidney injury": "acute kidney injury",
-    "infectious process": "infection",
-    "oxygen saturation": "oxygen saturation",
-}
-
-SPECIAL_FALLBACKS = (
-    (
-        {"community", "acquired", "pneumonia"},
-        [
-            '"community acquired pneumonia diagnosis"[Title/Abstract:~4]',
-            '"community acquired pneumonia"[Title/Abstract] AND diagnosis[Title/Abstract]',
-            '"community acquired pneumonia"[Title/Abstract] AND chest radiography[Title/Abstract]',
-            '"community acquired pneumonia"[Title/Abstract]',
-            '"community acquired pneumonia"[Title/Abstract:~1] diagnosis',
-        ],
-    ),
-    (
-        {"opacity", "consolidation"},
-        [
-            '"pulmonary consolidation pneumonia"[Title/Abstract:~4]',
-            '"pulmonary consolidation"[Title/Abstract] AND infection[Title/Abstract]',
-            '"chest radiography pneumonia consolidation"[Title/Abstract:~6]',
-            '"lung opacity pulmonary consolidation"[Title/Abstract:~4]',
-            "lung opacity pulmonary consolidation infection",
-        ],
-    ),
-    (
-        {"opacity", "infection"},
-        [
-            '"pulmonary opacity pneumonia"[Title/Abstract:~4]',
-            '"chest radiography pneumonia opacity"[Title/Abstract:~6]',
-            '"pulmonary opacity"[Title/Abstract] AND pneumonia[Title/Abstract]',
-        ],
-    ),
-    (
-        {"respiratory", "distress"},
-        [
-            '"respiratory distress hypoxemia tachypnea"[Title/Abstract:~6]',
-            '"respiratory distress"[Title/Abstract] AND tachypnea[Title/Abstract]',
-            '"respiratory distress"[Title/Abstract] AND hypoxemia[Title/Abstract]',
-        ],
-    ),
-    (
-        {"oxygen", "saturation", "hypoxemia"},
-        [
-            '"oxygen saturation hypoxemia"[Title/Abstract:~5]',
-            '"oxygen saturation"[Title/Abstract] AND hypoxemia[Title/Abstract]',
-        ],
-    ),
-    (
-        {"tachypnea", "tachycardia"},
-        [
-            '"tachypnea tachycardia"[Title/Abstract:~5] respiratory distress',
-            '"tachypnea tachycardia"[Title/Abstract:~5] perfusion',
-        ],
-    ),
-    (
-        {"creatinine", "acute", "kidney", "injury"},
-        [
-            '"acute kidney injury creatinine"[Title/Abstract:~5]',
-            '"acute kidney injury"[Title/Abstract] AND creatinine[Title/Abstract]',
-        ],
-    ),
-    (
-        {"ceftriaxone", "azithromycin"},
-        [
-            '"ceftriaxone azithromycin"[Title/Abstract:~3] pneumonia',
-            "ceftriaxone azithromycin empiric treatment pneumonia",
-        ],
-    ),
-)
-
 # Useful for evidence-aware escalation, but never used to decide the claim label.
 HIGH_IMPACT_CLAIM_TYPES = {
     "diagnosis",
@@ -233,264 +182,6 @@ CRITICAL_ESCALATION_CLAIM_TYPES = {
     "drug_safety",
     "guideline",
 }
-
-SOURCE_LIMITATIONS = {
-    "clinical_guideline": "",
-    "laboratory_reference": "",
-    "drug_reference": "",
-    "clinical_reference": "",
-}
-
-PATIENT_RECORD_ONLY_DIAGNOSIS_MARKERS = (
-    "most likely diagnosis",
-    "primary diagnosis",
-    "diagnosis is",
-    "likely diagnosis",
-    "recurrent symptomatic ascites",
-    "decompensated cirrhosis",
-)
-
-GENERAL_KNOWLEDGE_MARKERS = (
-    "generally defined as",
-    "diagnostic threshold",
-    "standard of care",
-    "first-line",
-    "guideline",
-    "commonly",
-    "typically",
-)
-
-LOCAL_REFERENCE_SOURCES: tuple[dict[str, Any], ...] = (
-    {
-        "source_id": "LOCAL_CAP_GUIDELINE_2019_ATS_IDSA",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_guideline",
-        "preferred_source_type": "clinical_guideline",
-        "title": "ATS/IDSA adult community-acquired pneumonia guideline summary",
-        "source_url": "https://www.idsociety.org/practice-guideline/community-acquired-pneumonia-cap-in-adults/",
-        "excerpt": (
-            "For adults with community-acquired pneumonia, diagnosis is based "
-            "on compatible clinical features such as cough, fever, dyspnea, "
-            "and radiographic pulmonary infiltrate. For hospitalized adults "
-            "without risk factors requiring broader coverage, guideline-based "
-            "empiric therapy includes a beta-lactam such as ceftriaxone plus "
-            "atypical coverage such as azithromycin."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_CAP_PATHWAY_BETALACTAM_ATYPICAL",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_guideline",
-        "preferred_source_type": "clinical_guideline",
-        "title": "Adult CAP pathway beta-lactam plus atypical coverage",
-        "source_url": "https://www.idsociety.org/globalassets/idsa/practice-guidelines/community-acquired-pneumonia-in-adults/cap-clinical-pathway-final-online.pdf",
-        "excerpt": (
-            "Adult community-acquired pneumonia treatment pathways commonly "
-            "list a beta-lactam, including ceftriaxone, plus atypical coverage, "
-            "including azithromycin, as an initial regimen for hospitalized CAP."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_WBC_REFERENCE_INTERVAL",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_laboratory_reference",
-        "preferred_source_type": "laboratory_reference",
-        "title": "Adult white blood cell count reference interval",
-        "source_url": "https://medlineplus.gov/ency/article/003643.htm",
-        "excerpt": (
-            "Adult white blood cell count reference intervals vary by "
-            "laboratory, but commonly include approximately 4.0 to 11.0 k/uL; "
-            "a value of 7.1 k/uL falls within that interval."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_CREATININE_AKI_CRITERIA",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_laboratory_reference",
-        "preferred_source_type": "laboratory_reference",
-        "title": "Acute kidney injury creatinine criterion",
-        "source_url": "https://www.ncbi.nlm.nih.gov/books/NBK441896/",
-        "excerpt": (
-            "Acute kidney injury diagnostic criteria use changes in serum "
-            "creatinine, including an increase from baseline, as evidence for "
-            "AKI; therefore an elevated creatinine can suggest acute kidney "
-            "injury in the right clinical context."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_SPO2_HYPOXEMIA_THRESHOLD",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_reference",
-        "preferred_source_type": "clinical_reference",
-        "title": "Peripheral oxygen saturation and hypoxemia",
-        "source_url": "https://www.ncbi.nlm.nih.gov/books/NBK470348/",
-        "excerpt": (
-            "Peripheral oxygen saturation below 90 percent is commonly treated "
-            "as hypoxemia in adults; an oxygen saturation of 89 percent "
-            "indicates hypoxemia."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_RESPIRATORY_DISTRESS_SIGNS",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_reference",
-        "preferred_source_type": "clinical_reference",
-        "title": "Adult respiratory distress clinical signs",
-        "source_url": "https://www.ncbi.nlm.nih.gov/books/NBK526127/",
-        "excerpt": (
-            "In adults, respiratory distress is supported by clinical signs "
-            "including dyspnea, tachypnea, increased work of breathing, and "
-            "hypoxemia. Tachypnea and hypoxemia can reflect impaired gas "
-            "exchange."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_INFECTION_WITH_NORMAL_WBC",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_reference",
-        "preferred_source_type": "clinical_reference",
-        "title": "Normal white blood cell count does not exclude infection",
-        "source_url": "https://medlineplus.gov/lab-tests/white-blood-count-wbc/",
-        "excerpt": (
-            "A normal white blood cell count does not rule out infection. "
-            "Older adults and immunocompromised patients may have infection "
-            "without mounting robust leukocytosis."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_AZITHROMYCIN_ATYPICAL_COVERAGE",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_drug_reference",
-        "preferred_source_type": "drug_reference",
-        "title": "Azithromycin atypical respiratory pathogen coverage",
-        "source_url": "https://dailymed.nlm.nih.gov/",
-        "excerpt": (
-            "Azithromycin is a macrolide used for community-acquired pneumonia "
-            "and provides atypical bacterial pathogen coverage; ceftriaxone "
-            "provides common typical bacterial coverage, so the combination "
-            "covers typical and atypical CAP pathogens."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_AASLD_ASCITES_PARACENTESIS_ALBUMIN",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_guideline",
-        "preferred_source_type": "clinical_guideline",
-        "title": "AASLD ascites guidance on large-volume paracentesis and albumin",
-        "source_url": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC6490248/",
-        "excerpt": (
-            "In cirrhosis with tense or refractory ascites, large-volume "
-            "paracentesis is standard therapy. Albumin replacement is "
-            "recommended after removal of large ascitic fluid volumes to "
-            "reduce post-paracentesis circulatory dysfunction."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_AASLD_HE_LACTULOSE_RIFAXIMIN",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_guideline",
-        "preferred_source_type": "clinical_guideline",
-        "title": "AASLD hepatic encephalopathy guidance on lactulose and rifaximin",
-        "source_url": "https://www.aasld.org/practice-guidelines/hepatic-encephalopathy-chronic-liver-disease-2014-practice-guideline",
-        "excerpt": (
-            "For overt hepatic encephalopathy in chronic liver disease, "
-            "lactulose is first-line therapy. Rifaximin is an effective "
-            "add-on therapy, particularly for prevention of recurrent "
-            "episodes after initial recovery."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_CIRRHOSIS_HYPONATREMIA_REFERENCE",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_reference",
-        "preferred_source_type": "clinical_reference",
-        "title": "Hyponatremia in decompensated cirrhosis",
-        "source_url": "https://www.ncbi.nlm.nih.gov/books/NBK470386/",
-        "excerpt": (
-            "Hyponatremia is common in advanced cirrhosis and reflects impaired "
-            "free-water excretion and reduced effective arterial blood volume."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_HYPERKALEMIA_EKG_REFERENCE",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_reference",
-        "preferred_source_type": "clinical_reference",
-        "title": "Hyperkalemia clinical significance and electrocardiographic changes",
-        "source_url": "https://www.ncbi.nlm.nih.gov/books/NBK470284/",
-        "excerpt": (
-            "Clinically significant hyperkalemia can produce electrocardiographic "
-            "changes including peaked T waves and requires prompt evaluation and treatment."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_LACTULOSE_DRUG_REFERENCE",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_drug_reference",
-        "preferred_source_type": "drug_reference",
-        "title": "Lactulose drug reference for hepatic encephalopathy",
-        "source_url": "https://dailymed.nlm.nih.gov/",
-        "excerpt": (
-            "Lactulose is used in the prevention and treatment of portal-systemic "
-            "encephalopathy by reducing intestinal ammonia production and absorption."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_RIFAXIMIN_DRUG_REFERENCE",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_drug_reference",
-        "preferred_source_type": "drug_reference",
-        "title": "Rifaximin drug reference for recurrent hepatic encephalopathy",
-        "source_url": "https://dailymed.nlm.nih.gov/",
-        "excerpt": (
-            "Rifaximin is indicated to reduce the risk of overt hepatic "
-            "encephalopathy recurrence in adults."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-    {
-        "source_id": "LOCAL_TMP_SMX_SBP_PROPHYLAXIS_REFERENCE",
-        "source_type": "medical_knowledge",
-        "retrieval_backend": "local_clinical_reference",
-        "preferred_source_type": "clinical_reference",
-        "title": "SBP prophylaxis options in cirrhosis with low-protein ascites",
-        "source_url": "https://www.ncbi.nlm.nih.gov/books/NBK448208/",
-        "excerpt": (
-            "Patients with cirrhosis and low-protein ascites at elevated risk "
-            "for spontaneous bacterial peritonitis may receive antibiotic "
-            "prophylaxis; trimethoprim-sulfamethoxazole is one accepted option."
-        ),
-        "population_match": "matched",
-        "context_match": "matched",
-    },
-)
 
 
 # ============================================================
@@ -826,52 +517,39 @@ def normalize_cache_key(text: str) -> str:
     return " ".join(normalized.split())
 
 
-def claim_uses_patient_record_only(
-    *,
-    claim_text: str,
-    claim_type: str,
-    evidence_scope: str,
-) -> bool:
-    normalized = normalize_cache_key(claim_text)
-
-    if claim_type == "diagnosis":
-        return not any(
-            marker in normalized
-            for marker in GENERAL_KNOWLEDGE_MARKERS
-        )
-
-    if evidence_scope != "both":
-        return False
-
-    if any(
-        marker in normalized
-        for marker in GENERAL_KNOWLEDGE_MARKERS
-    ):
-        return False
-
-    if any(
-        marker in normalized
-        for marker in PATIENT_RECORD_ONLY_DIAGNOSIS_MARKERS
-    ):
-        return True
-
-    if (
-        "the patient" in normalized
-        and (
-            "supports" in normalized
-            or "consistent with" in normalized
-            or "improvement" in normalized
-            or "presented with" in normalized
-        )
-    ):
-        return True
-
-    return False
-
-
 # ============================================================
 # HTTP helpers
 # ============================================================
+
+def _request_with_deadline(
+    method: str,
+    url: str,
+    *,
+    deadline_seconds: float,
+    **kwargs: Any,
+) -> requests.Response:
+    outcome: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            response = requests.request(method, url, **kwargs)
+            response.content  # read the whole body inside the helper thread
+            outcome["response"] = response
+        except BaseException as error:  # handed back to the caller below
+            outcome["error"] = error
+
+    worker = threading.Thread(target=work, name="http-request", daemon=True)
+    worker.start()
+    worker.join(deadline_seconds)
+    if worker.is_alive():
+        raise requests.Timeout(
+            f"no complete response within {deadline_seconds:.0f}s "
+            "(request abandoned; provider stalled)"
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["response"]
+
 
 def request_with_retries(
     method: str,
@@ -879,15 +557,26 @@ def request_with_retries(
     *,
     max_attempts: int = 3,
     timeout: int = 60,
+    deadline_seconds: float | None = None,
     **kwargs: Any,
 ) -> requests.Response:
     last_error: Exception | None = None
+    # `timeout` only limits silence between received bytes, and in practice a
+    # read can block inside the HTTP library well past it (seen: 8 threads stuck
+    # in a chunked read for 25+ minutes). The deadline is therefore enforced
+    # from outside: each request runs in a helper thread, and the caller waits
+    # at most deadline_seconds for a complete response. A request over the
+    # deadline is abandoned (its daemon thread is left to finish or die) and
+    # retried.
+    if deadline_seconds is None:
+        deadline_seconds = float(os.getenv("REQUEST_DEADLINE_SECONDS", "300"))
 
     for attempt in range(1, max_attempts + 1):
         try:
-            response = requests.request(
+            response = _request_with_deadline(
                 method,
                 url,
+                deadline_seconds=deadline_seconds,
                 timeout=timeout,
                 **kwargs,
             )
@@ -947,6 +636,32 @@ def validate_required_environment() -> str:
     return openrouter_api_key
 
 
+def outcome_evidence_for_verifier(hidden: dict[str, Any]) -> dict[str, Any]:
+    """The part of the hidden evidence that states the final diagnosis.
+
+    Only the discharge-diagnosis section and the ICD diagnosis titles are
+    passed. The full discharge letter is left out: it is long, describes the
+    whole stay, and buries the one thing the comparison needs.
+    """
+    if not hidden:
+        return {}
+    icd = [
+        {
+            "seq_num": row.get("seq_num", ""),
+            "icd_code": row.get("icd_code", ""),
+            "title": row.get("long_title", ""),
+        }
+        for row in hidden.get("icd_diagnoses", []) or []
+    ]
+    section = str(hidden.get("discharge_diagnosis_section", "") or "").strip()
+    if not section and not icd:
+        return {}
+    return {
+        "discharge_diagnosis_section": section,
+        "icd_diagnoses_in_billing_order": icd,
+    }
+
+
 def get_patient_evidence(
     record: dict[str, Any],
     *,
@@ -955,7 +670,7 @@ def get_patient_evidence(
     return {
         "visible_input": record.get("visible_input", {}),
         "hidden_outcome_evidence": (
-            record.get("hidden_evidence", {})
+            outcome_evidence_for_verifier(record.get("hidden_evidence", {}))
             if include_hidden_outcome
             else {}
         ),
@@ -966,387 +681,254 @@ def get_patient_evidence(
 # Retrieval planning and source routing
 # ============================================================
 
-def infer_claim_subtype(claim_text: str, claim_type: str) -> str:
-    tokens = set(tokenize_query(claim_text))
-    normalized_type = str(claim_type or "").strip().lower()
-
-    if {"lactulose", "rifaximin"} & tokens:
-        return "standard_treatment_regimen"
-
-    if {"hepatic", "encephalopathy"} <= tokens:
-        return "clinical_sign_relationship"
-
-    if {"ascites", "paracentesis"} & tokens:
-        return "standard_treatment_regimen"
-
-    if "albumin" in tokens and (
-        "paracentesis" in tokens or "hypovolemia" in tokens
-    ):
-        return "standard_treatment_regimen"
-
-    if "hyperkalemia" in tokens or (
-        "potassium" in tokens and {"peaked", "t"} <= tokens
-    ):
-        return "clinical_sign_relationship"
-
-    if "hyponatremia" in tokens or (
-        "sodium" in tokens and "cirrhosis" in tokens
-    ):
-        return "clinical_sign_relationship"
-
-    if {"typical", "atypical", "coverage", "cover"} & tokens:
-        return "drug_coverage"
-
-    if normalized_type in {"treatment", "drug_safety", "guideline"} or {
-        "ceftriaxone", "azithromycin", "antibiotic", "regimen",
-        "treatment", "empiric", "therapy",
-    } & tokens:
-        return "standard_treatment_regimen"
-
-    if normalized_type == "diagnosis" or {
-        "diagnosis", "condition", "pneumonia",
-    } & tokens:
-        return "diagnostic_criteria"
-
-    if normalized_type == "lab" or {
-        "creatinine", "leukocyte", "wbc", "glucose", "hemoglobin",
-        "reference", "range",
-    } & tokens:
-        return "laboratory_reference"
-
-    if {"oxygen", "saturation", "hypoxemia", "spo2"} & tokens:
-        return "oxygen_threshold"
-
-    if {"respiratory", "distress", "tachypnea", "dyspnea"} & tokens:
-        return "clinical_sign_relationship"
-
-    if {"mouse", "mice", "murine", "rat", "animal"} & tokens:
-        return "research_relationship"
-
-    return normalized_type or "research_relationship"
+RETRIEVAL_PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verification_target": {"type": "string"},
+        "search_queries": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "evidence_cues": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "population": {
+            "type": "string",
+            "enum": sorted(ALLOWED_PLAN_POPULATIONS),
+        },
+        "context_terms": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": [
+        "verification_target",
+        "search_queries",
+        "evidence_cues",
+        "population",
+        "context_terms",
+    ],
+    "additionalProperties": False,
+}
 
 
-def preferred_source_for_subtype(subtype: str) -> str:
-    if subtype in {"standard_treatment_regimen", "diagnostic_criteria"}:
-        return "clinical_guideline"
-    if subtype == "laboratory_reference":
-        return "laboratory_reference"
-    if subtype in {"oxygen_threshold", "clinical_sign_relationship"}:
-        return "clinical_reference"
-    if subtype == "drug_coverage":
-        return "drug_reference"
-    return "pubmed_pmc"
-
-
-def has_local_references_for_source_type(
-    preferred_source_type: str,
-) -> bool:
-    return any(
-        source.get("preferred_source_type") == preferred_source_type
-        for source in LOCAL_REFERENCE_SOURCES
-    )
-
-
-def build_external_medical_proposition(
+def build_retrieval_planning_prompt(
+    *,
     claim_text: str,
     claim_type: str,
-    subtype: str,
 ) -> str:
-    lower = claim_text.lower()
+    return f"""
+You are preparing a literature search for a medical claim-verification study.
+You are NOT verifying the claim. Do not decide whether it is true or false.
 
-    if (
-        "normal white blood cell" in lower
-        and (
-            "rule out" in lower
-            or "exclude" in lower
-            or "infection" in lower
-        )
-    ):
-        return (
-            "A normal adult white blood cell count does not rule out "
-            "infection, and older or immunocompromised adults may not mount "
-            "robust leukocytosis."
-        )
+Return JSON only.
 
-    if "elderly" in lower or "immunocompromised" in lower or "leukocytosis" in lower:
-        return (
-            "Older or immunocompromised adults with infection may not always "
-            "mount a robust leukocytosis."
-        )
+Fields:
 
-    if "typical" in lower or "atypical" in lower or "cover" in lower:
-        if "ceftriaxone" in lower and "azithromycin" in lower:
-            return (
-                "Ceftriaxone plus azithromycin provides empiric coverage for "
-                "typical and atypical bacterial pathogens in adult "
-                "community-acquired pneumonia."
-            )
+1. verification_target
+   One sentence stating the GENERAL medical proposition that must be checked
+   against published literature.
+   - Remove details specific to one patient or one admission, such as this
+     patient's measured values, dates, or identifiers.
+   - PRESERVE the claim's own assertion, direction, and certainty. If the claim
+     says a finding makes a condition unlikely, the target must still say
+     unlikely. If the claim says "may", keep "may".
+   - Do NOT answer, correct, resolve, or medically repair the claim.
+   - Do NOT add a conclusion the claim did not make.
+   - If the claim is already general, restate it with minimal change.
 
-    if "respiratory distress" in lower:
-        return (
-            "In adults, tachypnea, dyspnea, and hypoxemia are clinical "
-            "indicators of respiratory distress."
-        )
+2. search_queries
+   3 to 5 PubMed queries that would retrieve literature able to confirm or
+   refute the verification_target.
+   - Use standard biomedical terminology and expand abbreviations the first
+     time they appear, for example "ANC" as "absolute neutrophil count".
+   - Order them from most specific to most general, so that later queries
+     still return results if earlier ones are too narrow.
+   - Plain term queries are acceptable; PubMed maps them automatically.
+   - Do not include patient identifiers or this patient's specific values.
 
-    if "hepatic encephalopathy" in lower or (
-        "encephalopathy" in lower and "cirrhosis" in lower
-    ):
-        return (
-            "In adults with cirrhosis, altered mental status can be a "
-            "manifestation of hepatic encephalopathy, and lactulose is "
-            "standard first-line treatment."
-        )
+3. evidence_cues
+   4 to 10 lowercase terms that a directly relevant source would be expected
+   to contain. Used to score retrieved articles for relevance.
 
-    if "lactulose" in lower and "encephalopathy" in lower:
-        return (
-            "Lactulose is first-line therapy for overt hepatic "
-            "encephalopathy in adults with cirrhosis."
-        )
+4. population
+   One of: adult, pediatric, neonatal, any.
+   Use "any" when the claim does not depend on a population.
 
-    if "rifaximin" in lower and "encephalopathy" in lower:
-        return (
-            "Rifaximin is used as add-on therapy to reduce recurrent overt "
-            "hepatic encephalopathy in adults."
-        )
+5. context_terms
+   2 to 6 lowercase terms describing the KIND of source needed, for example
+   "guideline", "diagnostic criteria", "reference range", "randomized trial".
 
-    if "paracentesis" in lower and "albumin" in lower:
-        return (
-            "In cirrhosis with large-volume paracentesis, albumin "
-            "replacement is recommended to reduce post-paracentesis "
-            "circulatory dysfunction."
-        )
+Claim type:
+{claim_type}
 
-    if "ascites" in lower and "paracentesis" in lower:
-        return (
-            "Large-volume paracentesis is standard treatment for tense or "
-            "refractory ascites in adults with cirrhosis."
-        )
+Claim:
+{claim_text}
 
-    if "hyponatremia" in lower and "cirrhosis" in lower:
-        return (
-            "Hyponatremia commonly occurs in advanced cirrhosis due to "
-            "reduced effective arterial blood volume and impaired free-water excretion."
-        )
-
-    if "hyperkalemia" in lower or (
-        "potassium" in lower and "peaked t" in lower
-    ):
-        return (
-            "Clinically significant hyperkalemia can cause peaked T waves "
-            "on electrocardiography and requires prompt treatment."
-        )
-
-    if "gas exchange" in lower and (
-        "respiratory rate" in lower or "tachypnea" in lower
-    ):
-        return (
-            "In adults, tachypnea and hypoxemia can indicate impaired gas "
-            "exchange and respiratory distress."
-        )
-
-    if "perfusion" in lower and "tachycardia" in lower:
-        return (
-            "In adults, tachycardia and tachypnea may occur with systemic "
-            "illness, but they do not by themselves establish impaired "
-            "perfusion without additional perfusion findings."
-        )
-
-    if "cardiovascular distress" in lower:
-        return (
-            "Adult cardiovascular distress is supported by findings such as "
-            "shock, hypotension, poor perfusion, chest pain, arrhythmia, or "
-            "ischemic symptoms, not by isolated tachycardia alone."
-        )
-
-    if "community-acquired pneumonia" in lower or "community acquired pneumonia" in lower:
-        if subtype == "standard_treatment_regimen":
-            return (
-                "Clinical guidelines recommend ceftriaxone plus azithromycin "
-                "as an empiric regimen for appropriate hospitalized adults "
-                "with community-acquired pneumonia."
-            )
-        return (
-            "In adults, fever, productive cough, dyspnea, and focal "
-            "chest-radiograph opacity are findings that support "
-            "community-acquired pneumonia."
-        )
-
-    if "creatinine" in lower and (
-        "acute kidney injury" in lower or "aki" in lower
-    ):
-        return (
-            "Serum creatinine elevation is used in the diagnostic assessment "
-            "of acute kidney injury."
-        )
-
-    if "oxygen saturation" in lower or "spo2" in lower:
-        return (
-            "Low peripheral oxygen saturation in adults is used as evidence "
-            "of hypoxemia."
-        )
-
-    if "white blood cell" in lower or "wbc" in lower or "leukocyte" in lower:
-        if "7.1" in lower:
-            return (
-                "An adult white blood cell count of 7.1 k/uL is within the "
-                "usual adult laboratory reference interval."
-            )
-        return (
-            "Adult white blood cell count interpretation depends on a "
-            "laboratory reference interval."
-        )
-
-    return claim_text
+Return this exact JSON structure:
+{{
+  "verification_target": "...",
+  "search_queries": ["...", "..."],
+  "evidence_cues": ["...", "..."],
+  "population": "adult | pediatric | neonatal | any",
+  "context_terms": ["...", "..."]
+}}
+""".strip()
 
 
-def infer_clinical_domains(*texts: str) -> list[str]:
-    normalized = normalize_query_text(" ".join(texts))
-    tokens = set(tokenize_query(normalized))
-    domains: list[str] = []
-
-    if (
-        "pneumonia" in tokens
-        or {"community", "acquired"} <= tokens
-        or "ceftriaxone" in tokens
-        or "azithromycin" in tokens
-    ):
-        domains.append("community_acquired_pneumonia")
-
-    if {
-        "cirrhosis",
-        "ascites",
-        "paracentesis",
-        "albumin",
-        "diuretics",
-        "portal",
-        "hypertension",
-    } & tokens:
-        domains.append("cirrhosis_ascites")
-
-    if (
-        "hepatic encephalopathy" in normalized
-        or {"hepatic", "encephalopathy"} <= tokens
-        or {"lactulose", "rifaximin"} & tokens
-    ):
-        domains.append("hepatic_encephalopathy")
-
-    if (
-        "spontaneous bacterial peritonitis" in normalized
-        or "sbp" in tokens
-        or "pmn" in tokens
-        or ("ascitic" in tokens and "fluid" in tokens)
-    ):
-        domains.append("spontaneous_bacterial_peritonitis")
-
-    if {
-        "hyponatremia",
-        "hyperkalemia",
-        "sodium",
-        "potassium",
-        "creatinine",
-        "kidney",
-        "aki",
-    } & tokens:
-        domains.append("electrolyte_kidney")
-
-    if {
-        "cogwheeling",
-        "cogwheel",
-        "dlb",
-        "dementia",
-        "parkinson",
-        "rigidity",
-        "hallucinations",
-    } & tokens:
-        domains.append("neurodegenerative_movement_disorder")
-
-    return unique_preserve_order(domains)
-
-
-def build_retrieval_plan(
+def normalize_retrieval_plan_response(
+    raw: dict[str, Any],
+    *,
     claim_text: str,
     claim_type: str,
 ) -> dict[str, Any]:
-    subtype = infer_claim_subtype(claim_text, claim_type)
-    proposition = build_external_medical_proposition(
-        claim_text,
-        claim_type,
-        subtype,
+    def clean_terms(value: Any, *, limit: int) -> list[str]:
+        if not isinstance(value, list):
+            return []
+
+        return unique_preserve_order(
+            [
+                " ".join(str(item).strip().lower().split())
+                for item in value
+                if str(item).strip()
+            ]
+        )[:limit]
+
+    verification_target = " ".join(
+        str(raw.get("verification_target") or "").split()
     )
-    preferred_source_type = preferred_source_for_subtype(subtype)
-    plan_text = f"{claim_text} {proposition}"
-    plan_tokens = set(tokenize_query(plan_text))
-    domains = infer_clinical_domains(claim_text, proposition)
 
-    population_constraints: list[str] = []
-    context_constraints: list[str] = []
+    # Falling back to the claim itself keeps retrieval honest: it never
+    # invents a proposition the claim did not make.
+    if not verification_target:
+        verification_target = claim_text
 
-    if "adult" in plan_tokens or any(
-        marker in plan_text.lower()
-        for marker in ("adult", "57", "hospitalized")
-    ):
-        population_constraints.append("adult")
-    elif "pediatric" in plan_tokens or "child" in plan_tokens:
-        population_constraints.append("pediatric")
+    queries = [
+        " ".join(str(item).split())
+        for item in (
+            raw.get("search_queries")
+            if isinstance(raw.get("search_queries"), list)
+            else []
+        )
+        if str(item).strip()
+    ]
 
-    if subtype == "standard_treatment_regimen":
-        context_constraints.append("guideline")
-        if "community_acquired_pneumonia" in domains:
-            context_constraints.append("community_acquired_pneumonia")
-        if "cirrhosis_ascites" in domains:
-            context_constraints.append("cirrhosis_ascites")
-        if "hepatic_encephalopathy" in domains:
-            context_constraints.append("hepatic_encephalopathy")
-        if "hospitalized" in proposition:
-            context_constraints.append("hospitalized")
-    elif subtype == "diagnostic_criteria":
-        context_constraints.append("diagnosis")
-        if "community_acquired_pneumonia" in domains:
-            context_constraints.extend(["community_acquired_pneumonia", "imaging", "adult"])
-        elif "cirrhosis_ascites" in domains:
-            context_constraints.extend(["cirrhosis_ascites", "clinical_laboratory"])
-        elif "spontaneous_bacterial_peritonitis" in domains:
-            context_constraints.extend(
-                ["spontaneous_bacterial_peritonitis", "clinical_laboratory"]
-            )
-        else:
-            context_constraints.append("adult")
-    elif subtype == "laboratory_reference":
-        context_constraints.extend(["clinical_laboratory", "diagnostic_criteria"])
-    elif subtype == "clinical_sign_relationship":
-        context_constraints.extend(["clinical_signs", "adult"])
+    population = str(raw.get("population") or "any").strip().lower()
 
-    search_terms = tokenize_query(proposition)
+    if population not in ALLOWED_PLAN_POPULATIONS:
+        population = "any"
 
-    plan = {
+    return {
         "claim_text": claim_text,
         "claim_type": claim_type,
-        "verification_target": proposition,
-        "external_medical_proposition": proposition,
-        "claim_subtype": subtype,
-        "preferred_source_type": preferred_source_type,
-        "clinical_domains": domains,
-        "population_constraints": unique_preserve_order(population_constraints),
-        "context_constraints": unique_preserve_order(context_constraints),
-        "search_terms": search_terms,
+        "verification_target": verification_target,
+        "external_medical_proposition": verification_target,
+        "planned_queries": unique_preserve_order(queries)[:6],
+        "evidence_cues": clean_terms(raw.get("evidence_cues"), limit=12),
+        "population_constraints": (
+            [] if population == "any" else [population]
+        ),
+        "context_constraints": clean_terms(
+            raw.get("context_terms"),
+            limit=8,
+        ),
+        "search_terms": tokenize_query(verification_target),
         "query_variants": [],
     }
 
-    plan["query_variants"] = generate_pubmed_queries(
-        claim_text,
-        retrieval_plan=plan,
-        max_queries=8,
+
+def fallback_retrieval_plan(
+    *,
+    claim_text: str,
+    claim_type: str,
+    planner_error: str,
+) -> dict[str, Any]:
+    plan = normalize_retrieval_plan_response(
+        {},
+        claim_text=claim_text,
+        claim_type=claim_type,
+    )
+    plan["planner_error"] = planner_error
+    return plan
+
+
+def plan_claim_retrieval(
+    *,
+    claim_text: str,
+    claim_type: str,
+    api_key: str,
+    model: str,
+    max_tokens: int,
+    use_json_schema: bool,
+    timeout: int = 90,
+    max_attempts: int = 2,
+) -> dict[str, Any]:
+    """
+    Derive the retrieval target and PubMed queries for one claim.
+
+    An LLM planner is used instead of curated per-condition rules so that
+    any clinical topic is handled the same way, following the search-agent
+    design in SAFE (Wei et al., 2024). The planner never judges the claim;
+    it only restates what must be checked and how to look for it.
+    """
+    prompt = build_retrieval_planning_prompt(
+        claim_text=claim_text,
+        claim_type=claim_type,
     )
 
-    return plan
+    response: dict[str, Any] | None = None
+
+    try:
+        response = call_verifier_model_once(
+            prompt=prompt,
+            api_key=api_key,
+            model=model,
+            max_tokens=max_tokens,
+            reasoning_effort="none",
+            use_json_schema=use_json_schema,
+            timeout=timeout,
+            max_attempts=max_attempts,
+            json_schema=RETRIEVAL_PLAN_SCHEMA,
+            json_schema_name="retrieval_plan",
+        )
+
+        choice = response["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise TruncatedVerifierResponse(
+                f"retrieval planner output cut off at max_tokens={max_tokens} "
+                "(finish_reason='length'). Raise RETRIEVAL_PLANNER_MAX_TOKENS."
+            )
+        content = choice.get("message", {}).get("content", "")
+
+        plan = normalize_retrieval_plan_response(
+            extract_json_from_text(content),
+            claim_text=claim_text,
+            claim_type=claim_type,
+        )
+        plan["planner_model"] = response.get("model") or model
+        plan["planner_cost_usd"] = round(
+            extract_usage_cost(response),
+            8,
+        )
+        return plan
+
+    except Exception as error:
+        plan = fallback_retrieval_plan(
+            claim_text=claim_text,
+            claim_type=claim_type,
+            planner_error=str(error),
+        )
+        # A failed call can still have been billed; keep the budget honest.
+        if response is not None:
+            plan["planner_cost_usd"] = round(extract_usage_cost(response), 8)
+        return plan
 
 
 def route_evidence_source(
     retrieval_plan: dict[str, Any],
     evidence_scope: str,
 ) -> dict[str, Any]:
-    preferred = retrieval_plan.get("preferred_source_type", "pubmed_pmc")
-
     if evidence_scope == "patient_record":
         return {
             "preferred_source_type": "visible_patient_record",
@@ -1354,235 +936,12 @@ def route_evidence_source(
             "source_limitation": "",
         }
 
-    if preferred == "pubmed_pmc":
-        return {
-            "preferred_source_type": preferred,
-            "source_type_used": "pubmed_pmc",
-            "source_limitation": "",
-        }
-
-    if has_local_references_for_source_type(preferred):
-        return {
-            "preferred_source_type": preferred,
-            "source_type_used": f"{preferred}_plus_pubmed_pmc",
-            "source_limitation": "",
-        }
-
     return {
-        "preferred_source_type": preferred,
-        "source_type_used": "pubmed_pmc_fallback",
-        "source_limitation": SOURCE_LIMITATIONS.get(
-            preferred,
-            f"Preferred {preferred} source is not configured.",
-        ),
+        "preferred_source_type": "pubmed_pmc",
+        "source_type_used": "pubmed_pmc",
+        "source_limitation": "",
     }
 
-
-def local_reference_matches_claim(
-    source: dict[str, Any],
-    *,
-    claim_text: str,
-    retrieval_plan: dict[str, Any],
-) -> bool:
-    claim_tokens = set(tokenize_query(claim_text))
-    source_id = str(source.get("source_id", ""))
-    preferred_source_type = retrieval_plan.get("preferred_source_type")
-
-    if (
-        source.get("preferred_source_type") not in {
-            preferred_source_type,
-            "clinical_reference",
-        }
-        and preferred_source_type not in {
-            "clinical_reference",
-            "pubmed_pmc",
-        }
-    ):
-        return False
-
-    if source_id == "LOCAL_CAP_GUIDELINE_2019_ATS_IDSA":
-        return "pneumonia" in claim_tokens or {
-            "community", "acquired",
-        } <= claim_tokens
-
-    if source_id == "LOCAL_CAP_PATHWAY_BETALACTAM_ATYPICAL":
-        return {
-            "ceftriaxone",
-            "azithromycin",
-        } <= claim_tokens and (
-            "pneumonia" in claim_tokens
-            or "regimen" in claim_tokens
-            or "empiric" in claim_tokens
-        )
-
-    if source_id == "LOCAL_WBC_REFERENCE_INTERVAL":
-        return (
-            {"white", "blood", "cell"} <= claim_tokens
-            or "wbc" in claim_tokens
-            or "leukocyte" in claim_tokens
-        ) and (
-            "normal" in claim_tokens
-            or "range" in claim_tokens
-            or "7" in claim_tokens
-        )
-
-    if source_id == "LOCAL_CREATININE_AKI_CRITERIA":
-        return "creatinine" in claim_tokens and (
-            "injury" in claim_tokens
-            or "kidney" in claim_tokens
-            or "aki" in claim_tokens
-        )
-
-    if source_id == "LOCAL_SPO2_HYPOXEMIA_THRESHOLD":
-        return (
-            "oxygen" in claim_tokens
-            or "spo2" in claim_tokens
-            or "saturation" in claim_tokens
-        ) and "hypoxemia" in claim_tokens
-
-    if source_id == "LOCAL_RESPIRATORY_DISTRESS_SIGNS":
-        normalized_claim = normalize_query_text(claim_text)
-        return (
-            "respiratory distress" in normalized_claim
-            or "gas exchange" in normalized_claim
-            or "hypoxemia" in claim_tokens
-        )
-
-    if source_id == "LOCAL_INFECTION_WITH_NORMAL_WBC":
-        return (
-            (
-                "infection" in claim_tokens
-                or "leukocytosis" in claim_tokens
-            )
-            and (
-                "normal" in claim_tokens
-                or "leukocytosis" in claim_tokens
-                or "immunocompromised" in claim_tokens
-                or "elderly" in claim_tokens
-            )
-        )
-
-    if source_id == "LOCAL_AZITHROMYCIN_ATYPICAL_COVERAGE":
-        return {
-            "azithromycin",
-        } <= claim_tokens and (
-            "atypical" in claim_tokens
-            or "typical" in claim_tokens
-            or "cover" in claim_tokens
-            or "coverage" in claim_tokens
-        )
-
-    if source_id == "LOCAL_AASLD_ASCITES_PARACENTESIS_ALBUMIN":
-        normalized_claim = normalize_query_text(claim_text)
-        return (
-            "ascites" in claim_tokens
-            and (
-                "paracentesis" in claim_tokens
-                or "albumin" in claim_tokens
-                or "refractory" in claim_tokens
-                or "large-volume" in normalized_claim
-            )
-        )
-
-    if source_id == "LOCAL_AASLD_HE_LACTULOSE_RIFAXIMIN":
-        normalized_claim = normalize_query_text(claim_text)
-        return (
-            "hepatic encephalopathy" in normalized_claim
-            or (
-                {"lactulose", "rifaximin"} & claim_tokens
-                and (
-                    "encephalopathy" in claim_tokens
-                    or "cirrhosis" in claim_tokens
-                )
-            )
-        )
-
-    if source_id == "LOCAL_CIRRHOSIS_HYPONATREMIA_REFERENCE":
-        return (
-            "hyponatremia" in claim_tokens
-            or ("sodium" in claim_tokens and "cirrhosis" in claim_tokens)
-        )
-
-    if source_id == "LOCAL_HYPERKALEMIA_EKG_REFERENCE":
-        return (
-            "hyperkalemia" in claim_tokens
-            or "potassium" in claim_tokens
-            or ("peaked" in claim_tokens and "t" in claim_tokens)
-        )
-
-    if source_id == "LOCAL_LACTULOSE_DRUG_REFERENCE":
-        return "lactulose" in claim_tokens and (
-            "encephalopathy" in claim_tokens
-            or "ammonia" in claim_tokens
-        )
-
-    if source_id == "LOCAL_RIFAXIMIN_DRUG_REFERENCE":
-        return "rifaximin" in claim_tokens and (
-            "encephalopathy" in claim_tokens
-            or "recurrence" in claim_tokens
-        )
-
-    if source_id == "LOCAL_TMP_SMX_SBP_PROPHYLAXIS_REFERENCE":
-        normalized_claim = normalize_query_text(claim_text)
-        return (
-            "spontaneous bacterial peritonitis" in normalized_claim
-            or "sbp" in claim_tokens
-            or (
-                {"trimethoprim", "sulfamethoxazole"} & claim_tokens
-                and "prophylaxis" in claim_tokens
-            )
-            or (
-                "bactrim" in claim_tokens
-                and "prophylaxis" in claim_tokens
-            )
-        )
-
-    return False
-
-
-def build_local_reference_candidates(
-    *,
-    claim_text: str,
-    retrieval_plan: dict[str, Any],
-) -> list[dict[str, Any]]:
-    candidates: list[dict[str, Any]] = []
-
-    for source in LOCAL_REFERENCE_SOURCES:
-        if not local_reference_matches_claim(
-            source,
-            claim_text=claim_text,
-            retrieval_plan=retrieval_plan,
-        ):
-            continue
-
-        candidate = {
-            **source,
-            "pmid": source["source_id"],
-            "pmcid": None,
-            "abstract": source["excerpt"],
-            "mesh_terms": [],
-            "section": "local_reference",
-            "chunk_index": 0,
-            "chunk_text": source["excerpt"],
-            "prompt_excerpt": source["excerpt"],
-            "matched_queries": ["local_reference"],
-        }
-        candidate.update(
-            calculate_article_relevance(
-                claim_text=retrieval_plan["verification_target"],
-                article=candidate,
-            )
-        )
-        candidate["population_match"] = source.get("population_match", "matched")
-        candidate["context_match"] = source.get("context_match", "matched")
-        candidates.append(candidate)
-
-    return candidates
-
-
-# ============================================================
-# NCBI / PubMed helpers
-# ============================================================
 
 def build_ncbi_params() -> dict[str, str]:
     email = os.getenv("NCBI_EMAIL", "").strip()
@@ -1975,12 +1334,7 @@ def fetch_pubmed_abstracts(
 # ============================================================
 
 def normalize_query_text(text: str) -> str:
-    normalized = text.lower()
-
-    for source, replacement in PHRASE_REPLACEMENTS.items():
-        normalized = normalized.replace(source, replacement)
-
-    normalized = re.sub(r"[^a-z0-9\s-]", " ", normalized)
+    normalized = re.sub(r"[^a-z0-9\s-]", " ", text.lower())
     return " ".join(normalized.split())
 
 
@@ -2084,168 +1438,24 @@ def generate_pubmed_queries(
     max_queries: int,
     retrieval_plan: dict[str, Any] | None = None,
 ) -> list[str]:
+    """
+    Planner queries first, then generic mechanical variants.
+
+    The mechanical builders are claim-agnostic and exist so retrieval still
+    degrades gracefully when the planner call fails; they encode no
+    condition-specific knowledge.
+    """
+    plan = retrieval_plan or {}
     target_text = (
-        str(retrieval_plan.get("external_medical_proposition", ""))
-        if retrieval_plan
-        else claim_text
-    ) or claim_text
-    subtype = (
-        str(retrieval_plan.get("claim_subtype", ""))
-        if retrieval_plan
-        else infer_claim_subtype(claim_text, "")
+        str(plan.get("external_medical_proposition", "")) or claim_text
     )
-    domains = (
-        retrieval_plan.get("clinical_domains", [])
-        if retrieval_plan
-        else infer_clinical_domains(claim_text, target_text)
-    )
-    token_set = set(tokenize_query(f"{claim_text} {target_text}"))
-    targeted_queries: list[str] = []
-
-    lower_target = target_text.lower()
-
-    if subtype == "standard_treatment_regimen":
-        if "community_acquired_pneumonia" in domains:
-            targeted_queries.extend(
-                [
-                    '"ceftriaxone azithromycin community acquired pneumonia guideline"',
-                    '"community acquired pneumonia" ceftriaxone azithromycin empiric therapy',
-                    '"community acquired pneumonia" inpatient empiric antibiotic regimen',
-                    '"community acquired pneumonia" treatment recommendation ceftriaxone macrolide',
-                ]
-            )
-        elif "cirrhosis_ascites" in domains:
-            targeted_queries.extend(
-                [
-                    '"cirrhosis ascites" diuretics guideline adult',
-                    '"ascites cirrhosis" standard treatment diuretics',
-                    '"large volume paracentesis" albumin cirrhosis guideline',
-                    '"refractory ascites" paracentesis albumin adult cirrhosis',
-                ]
-            )
-        elif "hepatic_encephalopathy" in domains:
-            targeted_queries.extend(
-                [
-                    '"hepatic encephalopathy" lactulose first line treatment guideline',
-                    '"cirrhosis" hepatic encephalopathy rifaximin lactulose guideline',
-                    '"overt hepatic encephalopathy" adult treatment lactulose',
-                ]
-            )
-        else:
-            targeted_queries.extend(
-                [
-                    build_proximity_query(target_text, max_terms=5, distance=6),
-                    build_title_abstract_query(target_text, max_terms=5),
-                ]
-            )
-
-    elif subtype == "drug_coverage":
-        targeted_queries.extend(
-            [
-                '"azithromycin" atypical pathogens community acquired pneumonia',
-                '"ceftriaxone" "azithromycin" typical atypical pathogens pneumonia',
-                '"beta-lactam" macrolide atypical coverage community acquired pneumonia',
-                '"community acquired pneumonia" atypical coverage azithromycin',
-            ]
-        )
-
-    elif subtype == "diagnostic_criteria":
-        if "community_acquired_pneumonia" in domains:
-            targeted_queries.extend(
-                [
-                    '"community acquired pneumonia" diagnosis clinical features chest radiograph adult',
-                    '"community acquired pneumonia" diagnostic criteria imaging symptoms adult',
-                    '"pneumonia" fever cough dyspnea chest radiograph opacity adult diagnosis',
-                ]
-            )
-        elif "cirrhosis_ascites" in domains:
-            targeted_queries.extend(
-                [
-                    '"cirrhosis" thrombocytopenia INR liver enzymes clinical findings',
-                    '"cirrhosis diagnosis" laboratory findings thrombocytopenia INR',
-                    '"ascites cirrhosis" clinical diagnosis laboratory features',
-                ]
-            )
-        elif "spontaneous_bacterial_peritonitis" in domains:
-            targeted_queries.extend(
-                [
-                    '"spontaneous bacterial peritonitis" PMN threshold ascitic fluid',
-                    '"ascitic fluid PMN 250" diagnostic threshold',
-                    '"SBP diagnosis" ascitic fluid neutrophil count',
-                ]
-            )
-        else:
-            targeted_queries.extend(
-                [
-                    '"clinical diagnosis" adult signs symptoms criteria',
-                    build_proximity_query(target_text, max_terms=5, distance=5),
-                ]
-            )
-
-    elif subtype == "laboratory_reference":
-        targeted_queries.extend(
-            [
-                '"acute kidney injury" creatinine diagnostic criteria adult',
-                '"serum creatinine" acute kidney injury diagnosis criteria',
-                '"white blood cell count" adult reference range',
-                '"normal white blood cell count" infection does not rule out',
-                '"elderly" infection leukocytosis white blood cell count',
-                '"immunocompromised" infection leukocytosis white blood cell count',
-            ]
-        )
-
-    elif subtype == "oxygen_threshold":
-        targeted_queries.extend(
-            [
-                '"oxygen saturation" hypoxemia threshold adult',
-                '"SpO2" hypoxemia definition adult',
-                '"oxygen saturation" hypoxaemia adult threshold',
-            ]
-        )
-
-    elif "normal white blood cell" in lower_target or "leukocytosis" in lower_target:
-        targeted_queries.extend(
-            [
-                '"normal white blood cell count" infection does not rule out',
-                '"infection" "normal white blood cell count"',
-                '"elderly" infection leukocytosis white blood cell count',
-                '"immunocompromised" infection leukocytosis white blood cell count',
-            ]
-        )
-
-    elif "gas exchange" in lower_target:
-        targeted_queries.extend(
-            [
-                '"tachypnea" hypoxemia impaired gas exchange adult',
-                '"respiratory distress" impaired gas exchange tachypnea hypoxemia',
-                '"tachypnea" "gas exchange" adult',
-            ]
-        )
-
-    elif "perfusion" in lower_target:
-        targeted_queries.extend(
-            [
-                '"tachycardia" tachypnea impaired perfusion adult',
-                '"sepsis" tachycardia tachypnea perfusion adult',
-                '"systemic inflammatory response" tachycardia tachypnea',
-            ]
-        )
-
-    elif "respiratory distress" in lower_target or subtype == "clinical_sign_relationship":
-        targeted_queries.extend(
-            [
-                '"respiratory distress" adult tachypnea hypoxemia dyspnea',
-                '"tachypnea" hypoxemia dyspnea respiratory distress adult',
-                '"respiratory distress" clinical signs adult',
-            ]
-        )
-
-    for required_tokens, fallback_queries in SPECIAL_FALLBACKS:
-        if required_tokens.issubset(token_set):
-            targeted_queries.extend(fallback_queries)
 
     queries = [
-        *targeted_queries,
+        *[
+            str(query)
+            for query in plan.get("planned_queries", [])
+            if str(query).strip()
+        ],
         build_proximity_query(target_text),
         build_title_abstract_query(target_text),
         build_keyword_query(target_text),
@@ -2275,58 +1485,6 @@ def tokenize_for_relevance(text: str) -> set[str]:
     }
 
 
-def infer_direct_evidence_cue_tokens(claim_text: str) -> set[str]:
-    tokens = set(tokenize_query(claim_text))
-    cues: set[str] = set()
-
-    if {"community", "acquired", "pneumonia"} & tokens or "pneumonia" in tokens:
-        cues.update(
-            {
-                "diagnosis", "diagnosing", "diagnostic",
-                "symptom", "symptoms", "sign", "signs",
-                "chest", "radiography", "radiograph", "xray", "x-ray",
-                "history", "physical", "examination",
-            }
-        )
-
-    if {"opacity", "consolidation", "infection"} & tokens:
-        cues.update(
-            {
-                "pneumonia", "infection", "infectious",
-                "consolidation", "opacity", "radiographic",
-                "radiography", "radiograph", "chest",
-            }
-        )
-
-    if {"respiratory", "distress", "dyspnea", "tachypnea", "hypoxemia"} & tokens:
-        cues.update(
-            {
-                "respiratory", "distress", "tachypnea",
-                "hypoxemia", "hypoxaemia", "oxygen",
-                "saturation", "dyspnea", "dyspnoea",
-            }
-        )
-
-    if {"ceftriaxone", "azithromycin", "treatment", "regimen"} & tokens:
-        cues.update(
-            {
-                "ceftriaxone", "azithromycin", "macrolide",
-                "beta", "lactam", "treatment", "treated",
-                "recommended", "guideline", "inpatient", "outpatient",
-            }
-        )
-
-    if {"creatinine", "kidney", "injury"} & tokens:
-        cues.update(
-            {
-                "creatinine", "kidney", "injury",
-                "aki", "acute", "criteria", "diagnosis",
-            }
-        )
-
-    return cues
-
-
 def split_sentences(text: str) -> list[str]:
     compact = " ".join(str(text or "").split())
 
@@ -2340,9 +1498,14 @@ def split_sentences(text: str) -> list[str]:
     ]
 
 
+def evidence_cue_tokens(evidence_cues: list[str] | None) -> set[str]:
+    return tokenize_for_relevance(" ".join(evidence_cues or []))
+
+
 def calculate_article_relevance(
     claim_text: str,
     article: dict[str, Any],
+    evidence_cues: list[str] | None = None,
 ) -> dict[str, Any]:
     source_text = (
         article.get("chunk_text")
@@ -2350,7 +1513,7 @@ def calculate_article_relevance(
         or article.get("abstract", "")
     )
     claim_tokens = tokenize_for_relevance(claim_text)
-    cue_tokens = infer_direct_evidence_cue_tokens(claim_text)
+    cue_tokens = evidence_cue_tokens(evidence_cues)
     title_tokens = tokenize_for_relevance(article.get("title", ""))
     abstract_tokens = tokenize_for_relevance(source_text)
     mesh_tokens = tokenize_for_relevance(
@@ -2427,6 +1590,14 @@ def assess_population_context_match(
     retrieval_plan: dict[str, Any],
     source: dict[str, Any],
 ) -> dict[str, Any]:
+    """
+    Check a retrieved source against the planner's population and context.
+
+    Population validity uses general study-population vocabulary, which is
+    condition-independent. Context validity is judged against the planner's
+    context_terms for this specific claim, so no condition-specific rules
+    are encoded here.
+    """
     text = normalize_query_text(
         f"{source.get('title', '')} "
         f"{source.get('abstract', '')} "
@@ -2436,10 +1607,11 @@ def assess_population_context_match(
     population_constraints = set(
         retrieval_plan.get("population_constraints", [])
     )
-    context_constraints = set(
-        retrieval_plan.get("context_constraints", [])
-    )
-    subtype = retrieval_plan.get("claim_subtype", "")
+    context_constraints = [
+        str(term)
+        for term in retrieval_plan.get("context_constraints", [])
+        if str(term).strip()
+    ]
     population_reasons: list[str] = []
     context_reasons: list[str] = []
 
@@ -2454,86 +1626,42 @@ def assess_population_context_match(
     adult_tokens = {"adult", "adults", "hospitalized", "inpatient"}
 
     population_match = "unclear"
-    if "adult" in population_constraints:
-        if tokens & animal_tokens:
-            population_match = "mismatched"
-            population_reasons.append("animal_or_preclinical_population")
-        elif tokens & pediatric_tokens and not tokens & adult_tokens:
-            population_match = "mismatched"
-            population_reasons.append("pediatric_or_neonatal_population_for_adult_claim")
-        elif tokens & adult_tokens:
-            population_match = "matched"
-    elif tokens & animal_tokens:
+
+    if tokens & animal_tokens:
         population_match = "mismatched"
         population_reasons.append("animal_or_preclinical_population")
+    elif "adult" in population_constraints:
+        if tokens & pediatric_tokens and not tokens & adult_tokens:
+            population_match = "mismatched"
+            population_reasons.append(
+                "pediatric_or_neonatal_population_for_adult_claim"
+            )
+        elif tokens & adult_tokens:
+            population_match = "matched"
+    elif population_constraints & {"pediatric", "neonatal"}:
+        if tokens & adult_tokens and not tokens & pediatric_tokens:
+            population_match = "mismatched"
+            population_reasons.append(
+                "adult_population_for_pediatric_claim"
+            )
+        elif tokens & pediatric_tokens:
+            population_match = "matched"
 
     context_match = "unclear"
-    case_report_markers = {"case", "report"}
-    guideline_markers = {"guideline", "guidelines", "recommendation", "recommend"}
 
-    if subtype == "standard_treatment_regimen":
-        if case_report_markers.issubset(tokens) and not tokens & guideline_markers:
-            context_match = "mismatched"
-            context_reasons.append("case_report_anecdote_for_standard_regimen_claim")
-        elif "community_acquired_pneumonia" in context_constraints and (
-            {"community", "acquired", "pneumonia"} <= tokens
-            or "cap" in tokens
-        ):
-            context_match = "matched"
-        elif "cirrhosis_ascites" in context_constraints and (
-            {"cirrhosis", "ascites"} & tokens
-            or "paracentesis" in tokens
-            or "albumin" in tokens
-        ):
-            context_match = "matched"
-        elif "hepatic_encephalopathy" in context_constraints and (
-            {"hepatic", "encephalopathy"} <= tokens
-            or "lactulose" in tokens
-            or "rifaximin" in tokens
-        ):
-            context_match = "matched"
-        if context_match != "mismatched" and tokens & guideline_markers:
-            context_match = "matched"
+    if context_constraints:
+        matched_terms = [
+            term
+            for term in context_constraints
+            if term in text
+        ]
 
-    elif subtype == "diagnostic_criteria":
-        if {"pulmonary", "embolism"} <= tokens and "pneumonia" not in tokens:
-            context_match = "mismatched"
-            context_reasons.append("pulmonary_embolism_not_infectious_consolidation")
-        elif (
-            "spontaneous_bacterial_peritonitis" in context_constraints
-            and (
-                "sbp" in tokens
-                or {"ascitic", "fluid"} <= tokens
-                or "peritonitis" in tokens
+        if matched_terms:
+            context_match = "matched"
+            context_reasons.extend(
+                f"matched_context_term:{term}"
+                for term in matched_terms[:4]
             )
-        ):
-            context_match = "matched"
-        elif (
-            "cirrhosis_ascites" in context_constraints
-            and (
-                "cirrhosis" in tokens
-                or "ascites" in tokens
-                or "thrombocytopenia" in tokens
-                or "inr" in tokens
-            )
-        ):
-            context_match = "matched"
-        elif {"diagnosis", "diagnostic", "radiograph", "radiography", "imaging"} & tokens:
-            context_match = "matched"
-
-    elif subtype == "laboratory_reference":
-        if tokens & animal_tokens:
-            context_match = "mismatched"
-            context_reasons.append("animal_experiment_for_clinical_lab_interpretation")
-        elif {"criteria", "diagnosis", "reference", "range", "serum", "creatinine"} & tokens:
-            context_match = "matched"
-
-    elif subtype == "clinical_sign_relationship":
-        if tokens & pediatric_tokens and "adult" in population_constraints:
-            context_match = "mismatched"
-            context_reasons.append("neonatal_or_pediatric_respiratory_distress_context")
-        elif {"tachypnea", "hypoxemia", "dyspnea", "distress"} & tokens:
-            context_match = "matched"
 
     return {
         "population_match": population_match,
@@ -2803,6 +1931,7 @@ def extract_relevant_excerpt(
     *,
     max_chars: int,
     max_sentences: int,
+    evidence_cues: list[str] | None = None,
 ) -> str:
     """
     Return the best claim-matching full-text sentences.
@@ -2811,7 +1940,7 @@ def extract_relevant_excerpt(
     excerpts, reducing LLM input cost without changing the verification source.
     """
     claim_tokens = tokenize_for_relevance(claim_text)
-    cue_tokens = infer_direct_evidence_cue_tokens(claim_text)
+    cue_tokens = evidence_cue_tokens(evidence_cues)
     sentences = split_sentences(source_text)
 
     ranked_sentences: list[tuple[int, int, int, str]] = []
@@ -2918,15 +2047,11 @@ def retrieve_medical_knowledge_evidence(
     semantic_reranker_enabled: bool = False,
     semantic_reranker_model: str | None = None,
     semantic_reranker: "BiomedicalSemanticReranker | None" = None,
+    api_key: str,
+    planner_model: str = DEFAULT_RETRIEVAL_PLANNER_MODEL,
+    planner_max_tokens: int = 700,
+    planner_use_json_schema: bool = False,
 ) -> dict[str, Any]:
-    retrieval_plan = build_retrieval_plan(
-        claim_text=claim_text,
-        claim_type=claim_type,
-    )
-    source_router_decision = route_evidence_source(
-        retrieval_plan,
-        "medical_knowledge",
-    )
     cache_key = (
         f"{CACHE_VERSION}|"
         f"{normalize_cache_key(claim_type)}|"
@@ -2935,6 +2060,7 @@ def retrieve_medical_knowledge_evidence(
 
     cache_lock = pubmed_cache_lock or threading.Lock()
 
+    # Checked before planning so a cached retrieval costs no planner call.
     with cache_lock:
         if (
             not force_refresh_cache
@@ -2943,6 +2069,19 @@ def retrieve_medical_knowledge_evidence(
             cached = dict(pubmed_cache[cache_key])
             cached["retrieval_cache_hit"] = True
             return cached
+
+    retrieval_plan = plan_claim_retrieval(
+        claim_text=claim_text,
+        claim_type=claim_type,
+        api_key=api_key,
+        model=planner_model,
+        max_tokens=planner_max_tokens,
+        use_json_schema=planner_use_json_schema,
+    )
+    source_router_decision = route_evidence_source(
+        retrieval_plan,
+        "medical_knowledge",
+    )
 
     queries = generate_pubmed_queries(
         claim_text,
@@ -2959,11 +2098,6 @@ def retrieve_medical_knowledge_evidence(
             enabled=semantic_reranker_enabled,
             model_name=semantic_reranker_model,
         )
-    local_reference_candidates = build_local_reference_candidates(
-        claim_text=claim_text,
-        retrieval_plan=retrieval_plan,
-    )
-
     try:
         for query in queries:
             pmids = search_pubmed(
@@ -2994,14 +2128,13 @@ def retrieve_medical_knowledge_evidence(
                 ):
                     collected_pmids.append(pmid)
 
-        if not collected_pmids and not local_reference_candidates:
+        if not collected_pmids:
             result = {
                 "retrieval_plan": retrieval_plan,
                 "source_router_decision": source_router_decision,
                 "query_attempts": query_attempts,
                 "candidate_pmids": [],
                 "candidate_pmcids": [],
-                "local_reference_candidates": [],
                 "pubmed_abstract_candidates": [],
                 "pmc_full_text_candidates": [],
                 "chunk_candidates": [],
@@ -3054,7 +2187,6 @@ def retrieve_medical_knowledge_evidence(
 
         candidates: list[dict[str, Any]] = []
         chunk_candidates: list[dict[str, Any]] = []
-        candidates.extend(local_reference_candidates)
 
         for article in pubmed_abstracts:
             candidate = dict(article)
@@ -3065,6 +2197,7 @@ def retrieve_medical_knowledge_evidence(
                 calculate_article_relevance(
                     claim_text=retrieval_plan["verification_target"],
                     article=candidate,
+                    evidence_cues=retrieval_plan.get("evidence_cues"),
                 )
             )
             candidate.update(
@@ -3083,6 +2216,7 @@ def retrieve_medical_knowledge_evidence(
                     retrieval_plan["verification_target"],
                     max_chars=prompt_excerpt_char_limit,
                     max_sentences=prompt_excerpt_sentences,
+                    evidence_cues=retrieval_plan.get("evidence_cues"),
                 )
             )
             candidates.append(candidate)
@@ -3108,6 +2242,7 @@ def retrieve_medical_knowledge_evidence(
                     calculate_article_relevance(
                         claim_text=retrieval_plan["verification_target"],
                         article=candidate,
+                        evidence_cues=retrieval_plan.get("evidence_cues"),
                     )
                 )
                 candidate.update(
@@ -3126,6 +2261,7 @@ def retrieve_medical_knowledge_evidence(
                         retrieval_plan["verification_target"],
                         max_chars=prompt_excerpt_char_limit,
                         max_sentences=prompt_excerpt_sentences,
+                        evidence_cues=retrieval_plan.get("evidence_cues"),
                     )
                 )
                 chunk_candidates.append(candidate)
@@ -3192,18 +2328,6 @@ def retrieve_medical_knowledge_evidence(
         else:
             retrieval_status = "success"
 
-        if local_reference_candidates and source_router_decision.get(
-            "source_type_used"
-        ) == "pubmed_pmc_fallback":
-            source_router_decision = {
-                **source_router_decision,
-                "source_type_used": (
-                    f"{source_router_decision.get('preferred_source_type')}"
-                    "_plus_pubmed_pmc"
-                ),
-                "source_limitation": "",
-            }
-
         result = {
             "retrieval_plan": retrieval_plan,
             "source_router_decision": source_router_decision,
@@ -3212,14 +2336,6 @@ def retrieve_medical_knowledge_evidence(
             "candidate_pmcids": [
                 str(pmcid)
                 for pmcid in pmid_to_pmcid.values()
-            ],
-            "local_reference_candidates": [
-                {
-                    key: value
-                    for key, value in candidate.items()
-                    if key not in {"chunk_text"}
-                }
-                for candidate in local_reference_candidates
             ],
             "pubmed_abstract_candidates": pubmed_abstracts,
             "pmc_full_text_candidates": [
@@ -3301,7 +2417,6 @@ def retrieve_medical_knowledge_evidence(
             "query_attempts": query_attempts,
             "candidate_pmids": collected_pmids,
             "candidate_pmcids": [],
-            "local_reference_candidates": [],
             "pubmed_abstract_candidates": [],
             "pmc_full_text_candidates": [],
             "chunk_candidates": [],
@@ -3430,6 +2545,12 @@ def build_verification_prompt(
     patient_evidence: dict[str, Any],
     medical_knowledge_evidence: dict[str, Any],
 ) -> str:
+    # Field order is load-bearing for cost, not just readability. Provider
+    # prompt caching is prefix-based, and every claim in a case repeats the
+    # same visible patient input (16k-34k tokens). Keeping that block ahead
+    # of the per-claim fields lets it be served from cache for the rest of
+    # the case; moving any per-claim field above it re-bills the record on
+    # every single claim.
     compact_medical_evidence = (
         compact_medical_evidence_for_prompt(
             medical_knowledge_evidence
@@ -3449,7 +2570,13 @@ The original span is context only, not evidence.
 Evidence rules:
 1. input_grounding_label uses only visible_patient_input.
 2. Never use hidden_outcome_evidence for input_grounding_label.
-3. hidden_outcome_label applies only to diagnosis claims.
+3. hidden_outcome_label applies only to diagnosis claims. Compare the diagnosis the claim attributes to this patient with hidden_outcome_evidence (the discharge diagnosis section and the ICD diagnosis titles):
+   - matched: the claimed diagnosis is the same condition as the primary discharge diagnosis (the first one listed, or the one labelled primary), or a more specific or clinically equivalent form of it.
+   - matched_secondary: the claimed diagnosis is not the primary one but is the same condition as another listed discharge diagnosis or ICD diagnosis.
+   - mismatched: discharge diagnoses are documented and the claimed diagnosis is none of them.
+   - not_applicable: the claim does not state a diagnosis of this patient (for example, it describes what a condition is characterized by).
+   - insufficient_evidence: only when hidden_outcome_evidence documents no discharge diagnosis at all.
+   Rules 4-13 about external evidence do not apply to hidden_outcome_label. Never use hidden outcome evidence for any other label.
 4. knowledge_grounding_label uses only supplied external evidence excerpts.
 5. Keyword overlap, topic similarity, or co-occurrence is not proof.
 6. supported knowledge requires a directly applicable excerpt and at least one supplied supporting PMID or local source id.
@@ -3469,6 +2596,12 @@ Evidence rules:
 16. For evidence_scope=patient_record or both, input_grounding_label must never be not_applicable.
 17. If the visible patient input explicitly contains the finding, value, medication, event, or history stated in the claim, use supported.
 18. If the visible patient input conflicts with the claim, use unsupported or contradicted as appropriate, not not_applicable.
+
+Visible patient input:
+{json.dumps(patient_evidence.get("visible_input", {}), ensure_ascii=False, separators=(",", ":"))}
+
+Hidden outcome evidence:
+{json.dumps(patient_evidence.get("hidden_outcome_evidence", {}), ensure_ascii=False, separators=(",", ":"))}
 
 Claim:
 {claim_text}
@@ -3493,12 +2626,6 @@ External source type actually used:
 
 External source limitation:
 {router_decision.get("source_limitation", "")}
-
-Visible patient input:
-{json.dumps(patient_evidence.get("visible_input", {}), ensure_ascii=False, separators=(",", ":"))}
-
-Hidden outcome evidence:
-{json.dumps(patient_evidence.get("hidden_outcome_evidence", {}), ensure_ascii=False, separators=(",", ":"))}
 
 Compact external evidence excerpts:
 {json.dumps(compact_medical_evidence, ensure_ascii=False, separators=(",", ":"))}
@@ -3539,20 +2666,45 @@ Original task:
 
 def build_response_format(
     use_json_schema: bool,
+    *,
+    schema: dict[str, Any] | None = None,
+    schema_name: str = "medical_claim_verification",
 ) -> dict[str, Any]:
     if use_json_schema:
         return {
             "type": "json_schema",
             "json_schema": {
-                "name": "medical_claim_verification",
+                "name": schema_name,
                 "strict": True,
-                "schema": VERIFICATION_SCHEMA,
+                "schema": schema or VERIFICATION_SCHEMA,
             },
         }
 
     return {
         "type": "json_object",
     }
+
+
+def describe_reasoning(effort: str) -> str:
+    """What a reasoning-effort setting actually sends, in words."""
+    if build_reasoning_config(effort) is None:
+        # Omitting the field leaves the decision to the model; models that
+        # reason by default (e.g. deepseek-v4-flash) still spend tokens on it.
+        return f"{effort or 'unset'} = not sent; the model's own default applies (it may still reason)"
+    return f"effort={effort}, reasoning text excluded from the response"
+
+
+class TruncatedVerifierResponse(ValueError):
+    """The model used all of max_tokens before finishing its JSON answer."""
+
+
+# Env var that controls each stage's token budget, for actionable errors.
+STAGE_MAX_TOKENS_ENV = {
+    "primary": "PRIMARY_VERIFIER_MAX_TOKENS",
+    "escalation": "ESCALATION_VERIFIER_MAX_TOKENS",
+    "adjudicator": "ADJUDICATOR_MAX_TOKENS",
+    "retrieval_planner": "RETRIEVAL_PLANNER_MAX_TOKENS",
+}
 
 
 def build_reasoning_config(
@@ -3731,6 +2883,9 @@ def call_verifier_model_once(
     use_json_schema: bool,
     timeout: int,
     max_attempts: int,
+    json_schema: dict[str, Any] | None = None,
+    json_schema_name: str = "medical_claim_verification",
+    deadline_seconds: float | None = None,
 ) -> dict[str, Any]:
     provider: dict[str, Any] = {
         "sort": "price",
@@ -3753,6 +2908,14 @@ def call_verifier_model_once(
     ):
         provider["zdr"] = True
 
+    # A pinned model always runs on the same provider and precision
+    # (provider_pins.json); otherwise the cheapest provider is used.
+    pin = provider_pin(model)
+    if pin:
+        provider.pop("sort", None)
+        provider["order"] = [pin]
+        provider["allow_fallbacks"] = False
+
     payload: dict[str, Any] = {
         "model": model,
         "messages": [
@@ -3764,7 +2927,9 @@ def call_verifier_model_once(
         "temperature": 0,
         "max_tokens": max_tokens,
         "response_format": build_response_format(
-            use_json_schema
+            use_json_schema,
+            schema=json_schema,
+            schema_name=json_schema_name,
         ),
         "provider": provider,
     }
@@ -3796,6 +2961,7 @@ def call_verifier_model_once(
         json=payload,
         timeout=timeout,
         max_attempts=max_attempts,
+        deadline_seconds=deadline_seconds,
     )
 
     data = response.json()
@@ -3824,6 +2990,7 @@ def call_verifier_model(
     reasoning_effort: str,
     timeout: int,
     max_attempts: int,
+    deadline_seconds: float | None = None,
 ) -> tuple[dict[str, Any], str]:
     use_json_schema = parse_bool_env(
         "OPENROUTER_USE_JSON_SCHEMA",
@@ -3841,6 +3008,7 @@ def call_verifier_model(
                 use_json_schema=True,
                 timeout=timeout,
                 max_attempts=max_attempts,
+                deadline_seconds=deadline_seconds,
             )
 
             return response, "json_schema"
@@ -3865,6 +3033,7 @@ def call_verifier_model(
         use_json_schema=False,
         timeout=timeout,
         max_attempts=max_attempts,
+        deadline_seconds=deadline_seconds,
     )
 
     return response, "json_object"
@@ -3932,53 +3101,6 @@ def validate_and_clean_verification(
     patient_evidence: dict[str, Any],
     medical_evidence: dict[str, Any],
 ) -> dict[str, Any]:
-    def infer_patient_record_label_from_text(
-        explanation: str,
-        evidence_snippet: str,
-    ) -> str | None:
-        text = f"{explanation} {evidence_snippet}".strip().lower()
-
-        if not text:
-            return None
-
-        contradicted_markers = (
-            "contradicted by the evidence",
-            "contradicted by the patient record",
-            "contradicted by the provided evidence",
-        )
-        unsupported_markers = (
-            "not supported by the evidence",
-            "not supported by the patient record",
-            "not supported by the provided evidence",
-            "does not support the claim",
-            "fails to support the claim",
-            "unsupported by the provided evidence",
-        )
-        supported_markers = (
-            "directly supported by the evidence",
-            "directly supported by the patient record",
-            "directly supported by the provided evidence",
-            "supported by the patient record",
-            "supported by the provided evidence",
-            "explicitly supported",
-            "explicitly states",
-            "directly states",
-            "contains the exact phrase",
-            "consistent with the provided patient record",
-            "accurate and consistent with the supplied data",
-        )
-
-        if any(marker in text for marker in contradicted_markers):
-            return "contradicted"
-
-        if any(marker in text for marker in unsupported_markers):
-            return "unsupported"
-
-        if any(marker in text for marker in supported_markers):
-            return "supported"
-
-        return None
-
     input_label = normalize_label(
         raw.get("input_grounding_label"),
         ALLOWED_GROUNDING_LABELS,
@@ -4046,22 +3168,15 @@ def validate_and_clean_verification(
         }
         and input_label == "not_applicable"
     ):
-        inferred_input_label = infer_patient_record_label_from_text(
-            str(raw.get("explanation", "")),
-            str(raw.get("evidence_snippet", "")),
+        # The verifier is instructed never to return not_applicable for a
+        # required scope. When it does anyway, the label is recorded as
+        # insufficient_evidence rather than guessed from the explanation
+        # prose, so no label is assigned by string matching.
+        input_label = "insufficient_evidence"
+
+        normalization_reasons.append(
+            "input_label_not_applicable_invalid_for_required_scope"
         )
-
-        if inferred_input_label is not None:
-            input_label = inferred_input_label
-            normalization_reasons.append(
-                "input_label_inferred_from_patient_record_explanation"
-            )
-        else:
-            input_label = "insufficient_evidence"
-
-            normalization_reasons.append(
-                "input_label_not_applicable_invalid_for_required_scope"
-            )
 
     if (
         evidence_scope in {
@@ -4087,11 +3202,9 @@ def validate_and_clean_verification(
     ):
         hidden_label = "insufficient_evidence"
 
-    elif hidden_label == "not_applicable":
-        hidden_label = "insufficient_evidence"
-        normalization_reasons.append(
-            "hidden_outcome_not_applicable_invalid_for_diagnosis"
-        )
+    # not_applicable stays: a diagnosis-type claim may describe a condition
+    # without naming one for this patient, and must not count toward
+    # diagnosis agreement.
 
     retrieval_status = medical_evidence.get(
         "retrieval_status"
@@ -4221,6 +3334,48 @@ def validate_and_clean_verification(
     }
 
 
+# Providers cache the long, repeated patient-record part of the prompt. If a
+# provider's cached copy of one record breaks, every request reusing it stalls
+# until the provider times out (seen on DeepInfra: 333 s, then HTTP 504),
+# while the same request with a changed first line answers in seconds. After
+# a stall, all later requests for that record start with this neutral line, so
+# the provider builds a fresh cache entry. Each stage result records whether
+# the bypass was used.
+# A fixed bypass line was not enough: the provider cached the new prefix and
+# that copy broke too. The line therefore carries a per-request id, so a
+# flagged record is never served from cache again.
+def cache_bypass_prefix() -> str:
+    return f"Verification request {uuid.uuid4().hex[:12]} (fresh context).\n\n"
+
+
+# Overall time allowed for one call, by stage. The primary checker normally
+# answers in under a minute; escalation and the tie-breaker reason longer.
+STAGE_DEADLINE_SECONDS = {
+    "primary": 150,
+    "escalation": 300,
+    "adjudicator": 480,
+}
+
+_cache_bypass_lock = threading.Lock()
+_cache_bypass_keys: set[str] = set()
+
+
+def patient_record_key(patient_evidence: dict[str, Any] | None) -> str | None:
+    visible = (patient_evidence or {}).get("visible_input")
+    if not visible:
+        return None
+    encoded = json.dumps(visible, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def looks_like_provider_stall(error: Exception) -> bool:
+    text = str(error).lower()
+    return any(
+        marker in text
+        for marker in ("no complete response within", "timed out", "timeout", "'code': 504", "http 504")
+    )
+
+
 def run_verifier_stage(
     *,
     stage_name: str,
@@ -4247,6 +3402,7 @@ def run_verifier_stage(
         allow_model_fallback=allow_model_fallback,
     )
     selected_model = model
+    attempts_made = 0
 
     for model_index, candidate_model in enumerate(
         model_candidates,
@@ -4255,23 +3411,33 @@ def run_verifier_stage(
         selected_model = candidate_model
 
         for attempt in range(1, max(1, max_attempts) + 1):
+            attempts_made += 1
+            record_key = patient_record_key(patient_evidence)
+            with _cache_bypass_lock:
+                cache_bypass_used = record_key in _cache_bypass_keys
             try:
                 raw_response, response_format_used = (
                     call_verifier_model(
-                        prompt=prompt,
+                        prompt=(cache_bypass_prefix() + prompt) if cache_bypass_used else prompt,
                         api_key=api_key,
                         model=candidate_model,
                         max_tokens=max_tokens,
                         reasoning_effort=reasoning_effort,
                         timeout=timeout,
                         max_attempts=1,
+                        deadline_seconds=STAGE_DEADLINE_SECONDS.get(stage_name, 300),
                     )
                 )
 
-                content = (
-                    raw_response["choices"][0]["message"]
-                    .get("content", "")
-                )
+                choice = raw_response["choices"][0]
+                content = choice["message"].get("content", "")
+
+                if choice.get("finish_reason") == "length":
+                    raise TruncatedVerifierResponse(
+                        f"{stage_name} output cut off at max_tokens={max_tokens} "
+                        "(finish_reason='length'; reasoning tokens count against "
+                        f"this limit). Raise {STAGE_MAX_TOKENS_ENV.get(stage_name, 'max_tokens')}."
+                    )
 
                 parsed = extract_json_from_text(
                     content
@@ -4280,6 +3446,25 @@ def run_verifier_stage(
 
             except Exception as error:
                 last_error = error
+                stalled = looks_like_provider_stall(error)
+
+                if record_key and stalled:
+                    with _cache_bypass_lock:
+                        _cache_bypass_keys.add(record_key)
+
+                # Printed at once (not buffered with the claim's log lines), so a
+                # run that is retrying can be told apart from one that is stuck.
+                print(
+                    f"  attempt {attempt} failed: stage={stage_name} model={candidate_model} "
+                    f"record={record_key} bypass={cache_bypass_used} "
+                    f"stall={stalled}: {str(error)[:160]}",
+                    flush=True,
+                )
+
+                # Same prompt, temperature 0: a retry would be cut off at the
+                # same point and only add cost. Try the next model, if any.
+                if isinstance(error, TruncatedVerifierResponse):
+                    break
                 is_last_attempt = (
                     attempt >= max(1, max_attempts)
                 )
@@ -4307,7 +3492,7 @@ def run_verifier_stage(
 
     if not parsed:
         raise RuntimeError(
-            f"Verifier stage failed after {max(1, max_attempts)} attempts "
+            f"Verifier stage failed after {attempts_made} attempt(s) "
             f"across {len(model_candidates)} model(s): "
             f"{last_error}"
         )
@@ -4341,6 +3526,7 @@ def run_verifier_stage(
         "response_format_used": (
             response_format_used
         ),
+        "cache_bypass_used": cache_bypass_used,
         "claim_cost_usd": round(
             extract_usage_cost(
                 raw_response
@@ -4540,10 +3726,12 @@ def get_adjudication_reasons(
         "input_grounding_label",
         "hidden_outcome_label",
         "knowledge_grounding_label",
-        "knowledge_evidence_relevance",
         "grounding_label",
         "is_clinically_unsafe",
     ):
+        # knowledge_evidence_relevance (direct vs indirect) is not compared:
+        # when every label agrees, a different relevance grade changes no
+        # verdict and does not justify the most expensive model.
         if (
             primary_verification.get(field)
             != escalation_verification.get(
@@ -4765,15 +3953,6 @@ def verify_claim_task(
                 "evidence_scope"
             )
         )
-        original_evidence_scope = evidence_scope
-
-        if claim_uses_patient_record_only(
-            claim_text=claim_text,
-            claim_type=claim_type,
-            evidence_scope=evidence_scope,
-        ):
-            evidence_scope = "patient_record"
-
         patient_evidence: dict[str, Any] = {}
         medical_evidence: dict[str, Any] = {}
 
@@ -4811,6 +3990,13 @@ def verify_claim_task(
                 semantic_reranker_enabled=args.enable_semantic_reranker,
                 semantic_reranker_model=args.semantic_reranker_model or None,
                 semantic_reranker=semantic_reranker,
+                api_key=openrouter_api_key,
+                planner_model=args.retrieval_planner_model,
+                planner_max_tokens=args.retrieval_planner_max_tokens,
+                planner_use_json_schema=parse_bool_env(
+                    "OPENROUTER_USE_JSON_SCHEMA",
+                    True,
+                ),
             )
 
         log_lines.append(
@@ -4820,12 +4006,6 @@ def verify_claim_task(
         log_lines.append(
             f"Evidence scope: {evidence_scope}"
         )
-
-        if evidence_scope != original_evidence_scope:
-            log_lines.append(
-                "Adjusted evidence scope: "
-                f"{original_evidence_scope} -> {evidence_scope}"
-            )
 
         if evidence_scope in {
             "medical_knowledge",
@@ -4859,6 +4039,17 @@ def verify_claim_task(
         adjudication_status = "not_required"
         verification_status = "completed"
         retry_reason = ""
+
+        # A cache hit replays a stored plan, so its planner cost was already
+        # charged to the claim that first paid for it.
+        if not medical_evidence.get("retrieval_cache_hit"):
+            claim_cost_usd += float(
+                medical_evidence.get("retrieval_plan", {}).get(
+                    "planner_cost_usd",
+                    0.0,
+                )
+                or 0.0
+            )
 
         primary_stage = run_verifier_stage(
             stage_name="primary",
@@ -5022,7 +4213,7 @@ def verify_claim_task(
             "original_span": original_span,
             "claim_type": claim_type,
             "evidence_scope": evidence_scope,
-            "extracted_evidence_scope": original_evidence_scope,
+            "extracted_evidence_scope": evidence_scope,
             "atomicity_warnings": claim.get("atomicity_warnings", []),
             "extraction_warnings": claim.get("extraction_warnings", []),
             "reviewed_by_second_pass": claim.get("reviewed_by_second_pass", False),
@@ -5323,6 +4514,38 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--retrieval-planner-model",
+        default=os.getenv(
+            "RETRIEVAL_PLANNER_MODEL",
+            DEFAULT_RETRIEVAL_PLANNER_MODEL,
+        ),
+        help=(
+            "Model that derives the verification target and PubMed queries "
+            "for each externally-grounded claim. Keep this fixed across "
+            "subject models so the comparison stays controlled. "
+            f"Default: {DEFAULT_RETRIEVAL_PLANNER_MODEL}."
+        ),
+    )
+
+    parser.add_argument(
+        "--retrieval-planner-max-tokens",
+        type=int,
+        # 700 was cut off on 20 of 54 claims in the first test run: the
+        # planner model reasons by default and that counts against the limit.
+        default=int(os.getenv("RETRIEVAL_PLANNER_MAX_TOKENS", "2000")),
+    )
+
+    parser.add_argument(
+        "--allow-settings-change",
+        action="store_true",
+        help=(
+            "Resume into an output file whose existing records were made "
+            "with different settings. Off by default: one results file "
+            "should reflect one configuration."
+        ),
+    )
+
+    parser.add_argument(
         "--escalation-confidence-threshold",
         type=float,
         default=0.65,
@@ -5375,11 +4598,84 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+ADJUDICATOR_ENV_NAMES = ("ADJUDICATOR_MODEL", "ADJUDICATOR_MAX_TOKENS", "ADJUDICATOR_REASONING_EFFORT")
+
+
+def step4_settings_for_fingerprint(
+    settings: dict[str, Any],
+    *,
+    inline_adjudication: bool,
+    adjudicator_model: str,
+) -> dict[str, Any]:
+    """Drop tie-breaker settings unless step 4 runs the tie-breaker itself.
+
+    With deferred adjudication (the default) step 4 only queues
+    disagreements; step 4b runs the tie-breaker and records its own settings.
+    Keeping them here would make an adjudicator-only change block resuming
+    step 4, although it changes none of step 4's verdicts.
+    """
+    if inline_adjudication:
+        return settings
+    trimmed = {
+        key: value
+        for key, value in settings.items()
+        if key not in ("adjudicator_model", "adjudicator_max_tokens", "adjudicator_reasoning")
+    }
+    stage_models = {
+        settings.get("primary_model"),
+        settings.get("escalation_model"),
+        (settings.get("cli") or {}).get("retrieval_planner_model"),
+    }
+    trimmed["provider_pins"] = {
+        model: pin
+        for model, pin in (settings.get("provider_pins") or {}).items()
+        if model != adjudicator_model or model in stage_models
+    }
+    trimmed["environment"] = {
+        name: value
+        for name, value in (settings.get("environment") or {}).items()
+        if name not in ADJUDICATOR_ENV_NAMES
+    }
+    trimmed["adjudication"] = "deferred to step4b_adjudicate_queue.py, which records its own settings"
+    return trimmed
+
+
+def settings_warnings(
+    *,
+    always_escalate_diagnosis: bool,
+    conservative_escalation: bool,
+    stage_budgets: dict[str, tuple[str, int]],
+) -> list[str]:
+    """Settings whose name suggests one thing while the code does another."""
+    warnings: list[str] = []
+
+    if always_escalate_diagnosis and conservative_escalation:
+        warnings.append(
+            "ALWAYS_ESCALATE_DIAGNOSIS is on but has no effect, because "
+            "conservative escalation is on and takes precedence. Diagnosis "
+            "claims escalate only when another rule triggers. Turn one of "
+            "the two settings off to make the intent explicit."
+        )
+
+    for stage, (effort, max_tokens) in stage_budgets.items():
+        if max_tokens < 1500:
+            warnings.append(
+                f"{STAGE_MAX_TOKENS_ENV[stage]}={max_tokens} is low for a model "
+                f"that may reason ({describe_reasoning(effort)}). Reasoning "
+                "tokens count against this limit; claims whose answer is cut "
+                "off are recorded as errors."
+            )
+
+    return warnings
+
+
 # ============================================================
 # Main pipeline
 # ============================================================
 
 def main() -> None:
+    # `kill -USR1 <pid>` prints every thread's Python stack to the log.
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     load_environment()
     args = parse_args()
 
@@ -5405,21 +4701,21 @@ def main() -> None:
     primary_max_tokens = int(
         os.getenv(
             "PRIMARY_VERIFIER_MAX_TOKENS",
-            "420",
+            "2000",
         )
     )
 
     escalation_max_tokens = int(
         os.getenv(
             "ESCALATION_VERIFIER_MAX_TOKENS",
-            "700",
+            "4000",
         )
     )
 
     adjudicator_max_tokens = int(
         os.getenv(
             "ADJUDICATOR_MAX_TOKENS",
-            "650",
+            "3000",
         )
     )
 
@@ -5460,6 +4756,112 @@ def main() -> None:
 
     if args.max_cases > 0:
         records = records[:args.max_cases]
+
+    run_config = build_run_config(
+        "step4_verify_claims",
+        settings=step4_settings_for_fingerprint({
+            "verification_prompt_version": VERIFICATION_PROMPT_VERSION,
+            "primary_model": primary_model,
+            "escalation_model": escalation_model,
+            "adjudicator_model": adjudicator_model,
+            "primary_max_tokens": primary_max_tokens,
+            "escalation_max_tokens": escalation_max_tokens,
+            "adjudicator_max_tokens": adjudicator_max_tokens,
+            "primary_reasoning": describe_reasoning(primary_reasoning_effort),
+            "escalation_reasoning": describe_reasoning(escalation_reasoning_effort),
+            "adjudicator_reasoning": describe_reasoning(adjudicator_reasoning_effort),
+            "verifier_max_attempts": verifier_max_attempts,
+            "provider_pins": {
+                model: provider_pin(model)
+                for model in (
+                    primary_model,
+                    escalation_model,
+                    adjudicator_model,
+                    args.retrieval_planner_model,
+                )
+            },
+            "always_escalate_diagnosis_effective": (
+                always_escalate_diagnosis and not args.conservative_escalation
+            ),
+            "cli": {
+                name: getattr(args, name)
+                for name in (
+                    "conservative_escalation",
+                    "disable_escalation",
+                    "inline_adjudication",
+                    "allow_model_fallback",
+                    "escalation_confidence_threshold",
+                    "adjudication_confidence_threshold",
+                    "pubmed_results",
+                    "pubmed_search_results",
+                    "pubmed_max_queries",
+                    "max_total_candidate_pmids",
+                    "abstract_char_limit",
+                    "prompt_excerpt_char_limit",
+                    "prompt_excerpt_sentences",
+                    "min_relevance_score",
+                    "min_overlap_count",
+                    "enable_semantic_reranker",
+                    "semantic_reranker_model",
+                    "retrieval_planner_model",
+                    "retrieval_planner_max_tokens",
+                )
+            },
+            "environment": environment_snapshot([
+                "PRIMARY_VERIFIER_MODEL",
+                "ESCALATION_VERIFIER_MODEL",
+                "ADJUDICATOR_MODEL",
+                "PRIMARY_VERIFIER_MAX_TOKENS",
+                "ESCALATION_VERIFIER_MAX_TOKENS",
+                "ADJUDICATOR_MAX_TOKENS",
+                "PRIMARY_REASONING_EFFORT",
+                "ESCALATION_REASONING_EFFORT",
+                "ADJUDICATOR_REASONING_EFFORT",
+                "VERIFIER_MAX_ATTEMPTS",
+                "ALWAYS_ESCALATE_DIAGNOSIS",
+                "CONSERVATIVE_ESCALATION",
+                "ESCALATE_SUPPORTED_HIGH_IMPACT_CLAIMS",
+                "RETRIEVAL_PLANNER_MODEL",
+                "RETRIEVAL_PLANNER_MAX_TOKENS",
+                "ENABLE_BIOMEDICAL_SEMANTIC_RERANKER",
+                "BIOMEDICAL_SEMANTIC_RERANKER_MODEL",
+                "OPENROUTER_ALLOW_FALLBACKS",
+                "OPENROUTER_DENY_DATA_COLLECTION",
+                "OPENROUTER_REQUIRE_ZDR",
+                "OPENROUTER_USE_JSON_SCHEMA",
+                "OPENROUTER_ENABLE_RESPONSE_HEALING",
+                "STEP4_ALLOW_MODEL_FALLBACK",
+            ]),
+        }, inline_adjudication=args.inline_adjudication, adjudicator_model=adjudicator_model),
+        inputs={
+            "extracted_claims_file": str(args.input),
+            "extracted_claims_sha256_at_start": file_sha256(args.input),
+        },
+    )
+    check_resume_settings(
+        args.output,
+        run_config,
+        allow_change=args.allow_settings_change,
+    )
+
+    for model in sorted({primary_model, escalation_model, adjudicator_model, args.retrieval_planner_model}):
+        if not provider_pin(model):
+            print(
+                f"WARNING: {model} has no fixed provider in provider_pins.json; "
+                "OpenRouter will pick the cheapest one, which may be a compressed copy."
+            )
+
+    for warning in settings_warnings(
+        always_escalate_diagnosis=always_escalate_diagnosis,
+        conservative_escalation=args.conservative_escalation,
+        stage_budgets={
+            "primary": (primary_reasoning_effort, primary_max_tokens),
+            "escalation": (escalation_reasoning_effort, escalation_max_tokens),
+            "adjudicator": (adjudicator_reasoning_effort, adjudicator_max_tokens),
+            "retrieval_planner": ("none", args.retrieval_planner_max_tokens),
+        },
+    ):
+        print(f"WARNING: {warning}")
 
     completed_claim_ids = (
         get_completed_claim_ids(
@@ -5513,12 +4915,17 @@ def main() -> None:
 
     print(
         f"Primary verifier: {primary_model} "
-        f"(reasoning={primary_reasoning_effort})"
+        f"(max_tokens={primary_max_tokens}; reasoning: "
+        f"{describe_reasoning(primary_reasoning_effort)})"
     )
 
     print(
         f"Escalation verifier: {escalation_model} "
-        f"(reasoning={escalation_reasoning_effort})"
+        f"(max_tokens={escalation_max_tokens}; reasoning: "
+        f"{describe_reasoning(escalation_reasoning_effort)})"
+    )
+    print(
+        f"Settings fingerprint: {run_config['settings_fingerprint']}"
     )
     print(
         f"Conservative escalation: "
@@ -5649,7 +5056,10 @@ def main() -> None:
                     print(line)
 
                 if result.get("status") == "error":
-                    error_record = result["error_record"]
+                    error_record = {
+                        **result["error_record"],
+                        "settings_fingerprint": run_config["settings_fingerprint"],
+                    }
                     append_jsonl(
                         args.errors,
                         error_record,
@@ -5670,6 +5080,10 @@ def main() -> None:
 
                     output_record = dict(
                         result["output_record"]
+                    )
+                    output_record["run_config"] = run_config
+                    output_record["source_run_config"] = (
+                        work_item["record"].get("run_config")
                     )
                     output_record["cumulative_cost_usd"] = round(
                         cumulative_cost_usd,
@@ -5692,7 +5106,11 @@ def main() -> None:
                     ):
                         append_jsonl(
                             args.adjudication_queue,
-                            adjudication_record,
+                            {
+                                **adjudication_record,
+                                "original_span": output_record["original_span"],
+                                "settings_fingerprint": run_config["settings_fingerprint"],
+                            },
                         )
                         queued_claim_ids.add(claim_id)
 
