@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 
 import requests
 
+from http_deadline import request_with_deadline
 from run_provenance import (
     build_run_config,
     check_resume_settings,
@@ -521,36 +522,6 @@ def normalize_cache_key(text: str) -> str:
 # HTTP helpers
 # ============================================================
 
-def _request_with_deadline(
-    method: str,
-    url: str,
-    *,
-    deadline_seconds: float,
-    **kwargs: Any,
-) -> requests.Response:
-    outcome: dict[str, Any] = {}
-
-    def work() -> None:
-        try:
-            response = requests.request(method, url, **kwargs)
-            response.content  # read the whole body inside the helper thread
-            outcome["response"] = response
-        except BaseException as error:  # handed back to the caller below
-            outcome["error"] = error
-
-    worker = threading.Thread(target=work, name="http-request", daemon=True)
-    worker.start()
-    worker.join(deadline_seconds)
-    if worker.is_alive():
-        raise requests.Timeout(
-            f"no complete response within {deadline_seconds:.0f}s "
-            "(request abandoned; provider stalled)"
-        )
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["response"]
-
-
 def request_with_retries(
     method: str,
     url: str,
@@ -573,7 +544,7 @@ def request_with_retries(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            response = _request_with_deadline(
+            response = request_with_deadline(
                 method,
                 url,
                 deadline_seconds=deadline_seconds,
@@ -2687,11 +2658,16 @@ def build_response_format(
 
 def describe_reasoning(effort: str) -> str:
     """What a reasoning-effort setting actually sends, in words."""
-    if build_reasoning_config(effort) is None:
+    config = build_reasoning_config(effort)
+    if config is None:
         # Omitting the field leaves the decision to the model; models that
         # reason by default (e.g. deepseek-v4-flash) still spend tokens on it.
         return f"{effort or 'unset'} = not sent; the model's own default applies (it may still reason)"
-    return f"effort={effort}, reasoning text excluded from the response"
+    if config.get("enabled") is False:
+        return "off (reasoning disabled)"
+    if "max_tokens" in config:
+        return f"budget of about {config['max_tokens']} reasoning tokens (soft limit), reasoning text excluded"
+    return f"effort={config['effort']}, reasoning text excluded from the response"
 
 
 class TruncatedVerifierResponse(ValueError):
@@ -2710,10 +2686,28 @@ STAGE_MAX_TOKENS_ENV = {
 def build_reasoning_config(
     effort: str,
 ) -> dict[str, Any] | None:
+    """Translate a *_REASONING_EFFORT setting into OpenRouter's reasoning field.
+
+    none / off      -> reasoning disabled. (Before Nov 2026 "none" omitted the
+                       field, so models that reason by default still reasoned,
+                       and their reasoning length scaled with max_tokens.)
+    "" / default    -> field not sent; the model decides.
+    budget:N        -> soft budget of N reasoning tokens.
+    low/medium/high -> effort level.
+    """
     effort = str(effort or "").strip().lower()
 
-    if effort in {"", "default", "omit", "none"}:
+    if effort in {"", "default", "omit"}:
         return None
+
+    if effort in {"none", "off", "disabled", "false"}:
+        return {"enabled": False}
+
+    if effort.startswith("budget:"):
+        return {
+            "max_tokens": int(effort.split(":", 1)[1]),
+            "exclude": True,
+        }
 
     return {
         "effort": effort,
@@ -4658,6 +4652,8 @@ def settings_warnings(
         )
 
     for stage, (effort, max_tokens) in stage_budgets.items():
+        if describe_reasoning(effort).startswith("off"):
+            continue
         if max_tokens < 1500:
             warnings.append(
                 f"{STAGE_MAX_TOKENS_ENV[stage]}={max_tokens} is low for a model "

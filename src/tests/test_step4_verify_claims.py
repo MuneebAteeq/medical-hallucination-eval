@@ -966,12 +966,12 @@ class Step4VerificationTests(unittest.TestCase):
         warnings = step4.settings_warnings(
             always_escalate_diagnosis=True,
             conservative_escalation=True,
-            stage_budgets={"primary": ("none", 420), "escalation": ("high", 4000), "adjudicator": ("medium", 3000)},
+            stage_budgets={"primary": ("default", 420), "escalation": ("high", 4000), "adjudicator": ("medium", 3000)},
         )
         self.assertTrue(any("ALWAYS_ESCALATE_DIAGNOSIS" in w for w in warnings))
         self.assertTrue(any("PRIMARY_VERIFIER_MAX_TOKENS=420" in w for w in warnings))
         self.assertFalse(any("ESCALATION_VERIFIER_MAX_TOKENS" in w for w in warnings))
-        self.assertIn("may still reason", step4.describe_reasoning("none"))
+        self.assertIn("may still reason", step4.describe_reasoning("default"))
 
     def test_truncated_planner_falls_back_with_clear_error_and_cost(self):
         truncated = {"choices": [{"finish_reason": "length", "message": {"content": None}}], "usage": {"cost": 0.002}}
@@ -1082,6 +1082,18 @@ class Step4VerificationTests(unittest.TestCase):
         self.assertNotEqual(prompts[1].splitlines()[0], prompts[2].splitlines()[0])
         self.assertTrue(second["cache_bypass_used"])
         step4._cache_bypass_keys.clear()
+
+    def test_reasoning_settings_mean_what_they_say(self):
+        self.assertEqual(step4.build_reasoning_config("none"), {"enabled": False})
+        self.assertEqual(step4.build_reasoning_config("off"), {"enabled": False})
+        self.assertIsNone(step4.build_reasoning_config(""))
+        self.assertEqual(step4.build_reasoning_config("budget:2000"), {"max_tokens": 2000, "exclude": True})
+        self.assertEqual(step4.build_reasoning_config("high"), {"effort": "high", "exclude": True})
+        self.assertEqual(step4.describe_reasoning("none"), "off (reasoning disabled)")
+        # no "low token limit" warning when reasoning is off
+        warnings = step4.settings_warnings(always_escalate_diagnosis=False, conservative_escalation=True,
+                                           stage_budgets={"primary": ("none", 420)})
+        self.assertEqual(warnings, [])
 
     def test_compact_evidence_does_not_contain_complete_full_articles(self):
         long_text = "x" * 5000

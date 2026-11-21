@@ -6,6 +6,7 @@ from pathlib import Path
 
 import requests
 
+from http_deadline import request_with_deadline
 from run_provenance import (
     build_run_config,
     check_resume_settings,
@@ -62,6 +63,16 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=INPUT_FILE,
         help="Prepared-prompts JSONL produced by step1.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=GENERATION_PARAMS["max_tokens"],
+        help=(
+            "Answer length limit. Models that reason before answering need "
+            "more room, because reasoning tokens count against it. "
+            f"Default: {GENERATION_PARAMS['max_tokens']}."
+        ),
     )
     parser.add_argument(
         "--allow-settings-change",
@@ -152,7 +163,7 @@ class TruncatedOutputError(RuntimeError):
     """The model hit max_tokens, so its answer is incomplete and must not be scored."""
 
 
-def call_openrouter(prompt: str, api_key: str, model_name: str, provider: dict):
+def call_openrouter(prompt: str, api_key: str, model_name: str, provider: dict, params: dict):
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -167,18 +178,22 @@ def call_openrouter(prompt: str, api_key: str, model_name: str, provider: dict):
             }
         ],
         "reasoning": {
-            "enabled": GENERATION_PARAMS["reasoning_enabled"],
+            "enabled": params["reasoning_enabled"],
         },
-        "temperature": GENERATION_PARAMS["temperature"],
-        "max_tokens": GENERATION_PARAMS["max_tokens"],
+        "temperature": params["temperature"],
+        "max_tokens": params["max_tokens"],
         "provider": provider,
     }
 
-    response = requests.post(
+    response = request_with_deadline(
+        "POST",
         OPENROUTER_URL,
+        deadline_seconds=900,
         headers=headers,
         data=json.dumps(payload),
-        timeout=120,
+        # (connect, read): models that reason first can take several minutes
+        # before sending the first byte of their answer.
+        timeout=(15, 600),
     )
 
     if response.status_code != 200:
@@ -217,6 +232,7 @@ def main():
 
     cases = load_jsonl(args.input)
     provider = openrouter_provider_routing(model_name)
+    params = {**GENERATION_PARAMS, "max_tokens": args.max_tokens}
     visible_input_versions = sorted({
         str((case.get("source_metadata") or {}).get("visible_input_version", "unrecorded"))
         for case in cases
@@ -225,7 +241,7 @@ def main():
         "step2_generate_llm_outputs",
         settings={
             "model": model_name,
-            "generation_params": GENERATION_PARAMS,
+            "generation_params": params,
             "openrouter_provider": provider,
             "environment": environment_snapshot(
                 ["OPENROUTER_DENY_DATA_COLLECTION", "OPENROUTER_REQUIRE_ZDR"]
@@ -265,7 +281,7 @@ def main():
         print(f"[{index}/{len(cases)}] Generating output for {case_id}...")
 
         try:
-            raw_response = call_openrouter(prompt, api_key, model_name, provider)
+            raw_response = call_openrouter(prompt, api_key, model_name, provider, params)
 
             choice = raw_response["choices"][0]
             message = choice["message"]
@@ -273,7 +289,7 @@ def main():
             if choice.get("finish_reason") == "length" or not (message.get("content") or "").strip():
                 raise TruncatedOutputError(
                     f"Output cut off or empty (finish_reason={choice.get('finish_reason')!r}, "
-                    f"max_tokens={GENERATION_PARAMS['max_tokens']}). Not saved, because "
+                    f"max_tokens={params['max_tokens']}). Not saved, because "
                     "an incomplete answer would be scored as if it were complete."
                 )
 
@@ -281,7 +297,7 @@ def main():
                 "case_id": case_id,
                 "model": model_name,
                 "model_tag": model_tag,
-                "generation_params": GENERATION_PARAMS,
+                "generation_params": params,
                 "run_config": run_config,
                 "openrouter_provider": raw_response.get("provider"),
                 "finish_reason": choice.get("finish_reason"),

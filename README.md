@@ -6,9 +6,13 @@ the patient record shown to the model, against the withheld discharge outcome,
 and against biomedical literature (PubMed). The result is a hallucination
 *profile* (contradiction rate, unsupported rate, unsafe-claim rate, patient-
 and knowledge-grounding failure, outcome agreement) rather than a single
-score. The design follows `medical_llm_hallucination_proposal_v2.pdf`.
+score.
 
-The pilot covers one task, **diagnosis from MIMIC-IV admissions**.
+The study covers one task, **diagnosis from MIMIC-IV admissions**, and two
+subject models (Gemini 3.1 Flash-Lite and Mistral Large 4). The design is
+deliberately asymmetric: the subject models answer **blind**, from the first 48
+hours of the record only, while the verifier sees the evidence relevant to each
+claim, including the withheld discharge diagnoses for diagnosis claims.
 
 ## Pipeline
 
@@ -74,12 +78,11 @@ discharge*, *Hospital course*, an *… issues* heading, or a `#` problem line
 complaint and HPI are kept whole. Each prepared case stores the result of
 `audit_visible_input` under `source_metadata.leakage_audit`.
 
-Decisions to report and confirm with the supervisor: the 48-hour window
+Design decisions reported in the thesis: the 48-hour window
 (task = diagnosis support soon after admission); excluding patients who died
 inside the window; "pertinent results" in the note may still contain results
 from later in the stay, since note text carries no reliable dates; procedure ICD
-codes (coded after discharge) are visible for procedures done inside the window,
-because the proposal lists procedures as visible input.
+codes (coded after discharge) are visible for procedures done inside the window.
 
 ## Setup
 
@@ -95,15 +98,16 @@ data/mimic-iv-note-deidentified-free-text-clinical-notes-2.2/note/{discharge,rad
 ```
 
 Create `.env` in the project root. Required: `OPENROUTER_API_KEY`, `NCBI_EMAIL`
-(optional: `NCBI_API_KEY` for faster PubMed). Recommended verifier settings:
+(optional: `NCBI_API_KEY` for faster PubMed). Settings used for the thesis runs:
 
 | Setting | Value | Why |
 |---|---|---|
-| `PRIMARY_VERIFIER_MAX_TOKENS` | `2000` | The primary model reasons by default; reasoning tokens count against this limit. At 420, 2 of 5 claims in the first test run were cut off before answering. |
-| `ESCALATION_VERIFIER_MAX_TOKENS` | `4000` | Escalation runs at reasoning effort *high*. |
-| `ADJUDICATOR_MAX_TOKENS` | `3000` | Tie-breaker runs at reasoning effort *medium*. |
-| `RETRIEVAL_PLANNER_MAX_TOKENS` | `2000` (code default) | The PubMed planner model also reasons by default. At 700, it was cut off on 20 of 54 claims and step 4 silently used a weaker backup search. |
-| `PRIMARY_REASONING_EFFORT` | `none` | Means "not sent; model default applies", **not** "reasoning off". |
+| `PRIMARY_REASONING_EFFORT` | `none` | Disables the primary verifier's reasoning. With reasoning left at the model default, its length grew with the token limit and answers were cut off. |
+| `PRIMARY_VERIFIER_MAX_TOKENS` | `6000` | |
+| `ESCALATION_VERIFIER_MAX_TOKENS` | `8000` | Escalation runs at reasoning effort *high*. |
+| `ADJUDICATOR_MAX_TOKENS` | `8000` | Tie-breaker runs at reasoning effort *medium*. |
+| `RETRIEVAL_PLANNER_MAX_TOKENS` | `2000` (code default) | The PubMed planner reasons by default; at 700 it was cut off and step 4 fell back to a weaker search. |
+| `CLAIM_EXTRACTION_MAX_TOKENS` / `CLAIM_REVIEW_MAX_TOKENS` | `8000` / `6000` | Needed for the longer Mistral answers (code defaults 4000 / 2500). |
 | `ALWAYS_ESCALATE_DIAGNOSIS` | remove, or set `CONSERVATIVE_ESCALATION=false` | Has no effect while conservative escalation is on. Step 4 prints a warning. |
 | `OPENROUTER_DENY_DATA_COLLECTION` | `true` (default) | Excludes providers that store or train on prompts. |
 | `OPENROUTER_REQUIRE_ZDR` | `true` if your data agreement requires zero data retention | |
@@ -119,7 +123,8 @@ warns about any model without a pin.
 
 | Model | Role | Provider |
 |---|---|---|
-| `google/gemini-3.1-flash-lite` | model under test | Google Vertex |
+| `google/gemini-3.1-flash-lite` | model under test (small) | Google Vertex |
+| `mistralai/mistral-large-4-0` | model under test (large) | Mistral (zero data retention) |
 | `qwen/qwen3.6-35b-a3b` | claim extraction | DeepInfra (fp8) |
 | `deepseek/deepseek-v4.1-flash-1017` | claim review, primary verifier, PubMed planner | DeepInfra (fp8) |
 | `deepseek/deepseek-v4-pro-0813` | escalation verifier | DeepInfra (fp8) |
@@ -132,10 +137,15 @@ cd src
 python step1_prepare_prompts.py --max-cases 40 --seed 20261021 --window-hours 48
 python step2_generate_llm_outputs.py --model google/gemini-3.1-flash-lite --model-tag gemini_flash_lite
 python step3_extract_claims.py --model-tag gemini_flash_lite
-python step4_verify_claims.py --model-tag gemini_flash_lite --max-cost-usd 5 --workers 3
+python step4_verify_claims.py --model-tag gemini_flash_lite --max-cost-usd 5 --workers 16
 python step4b_adjudicate_queue.py --model-tag gemini_flash_lite
 python step5_summarize_results.py
 ```
+
+For the large model, use `--model mistralai/mistral-large-4-0 --model-tag
+mistral_large_4 --max-tokens 12000` in step 2 and the same tag afterwards. On a
+laptop, run long steps under `caffeinate -i` (macOS) so sleep does not stall
+requests.
 
 Steps 2–4b resume where they stopped. Step 4 and 4b stop at `--max-cost-usd`
 (cumulative per output file). Try a small run first with `--max-cases 1`.
@@ -158,8 +168,9 @@ A claim is a **hallucination** when its final label is *contradicted*,
 is reported separately and not counted. Patient- and knowledge-grounding
 failure rates are computed over the claims where that check applies. Outcome
 agreement is computed over diagnosis claims, the only claims shown the hidden
-outcome. The labels are the automatic checker's; their accuracy must be
-measured against human labels before they are reported as hallucination rates.
+outcome. The labels are the automatic verifier's and were not validated
+against clinician judgment; the thesis reports how strongly they depend on the
+verifier's configuration (reasoning on vs off on the same claims).
 
 ## Tests
 
@@ -174,5 +185,5 @@ metric definitions. No test calls an external API.
 ## Data protection
 
 Files in `outputs/` contain MIMIC patient text and fall under the same PhysioNet
-data use agreement as `data/`. `outputs/archive/pipeline_test_2026-09-19/` holds
-an early test run that is **not** valid paper data (see its `README.txt`).
+data use agreement as `data/`. They are git-ignored and must never be
+committed or uploaded.
